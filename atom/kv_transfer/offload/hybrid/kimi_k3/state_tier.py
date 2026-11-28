@@ -33,15 +33,28 @@ class StateOffloadTier:
     Neither side can hold a second opinion about what is stored.
     """
 
-    def __init__(self, codec, *, max_workers: int = 1, staging_lanes: int = 2) -> None:
+    def __init__(
+        self,
+        codec,
+        *,
+        max_workers: int = 1,
+        staging_lanes: int = 2,
+        load_workers: int | None = None,
+    ) -> None:
         self.codec = codec
+        # Loads queue behind each other on a one-thread executor: at high
+        # concurrency a resuming request waits out every load ahead of it,
+        # and that wait is TTFT. Each load thread keys its own staging buffer
+        # (`StagedTransfer._tls`, one entry each) and writes a distinct slot,
+        # so extra load threads cost one entry of HBM apiece and nothing else.
+        load_workers = max(1, int(load_workers or max_workers))
         # Two lanes, not one queue. A load is on the TTFT critical path and a
         # store is not; a single serial executor made that unenforceable -- a
         # later-step load queued behind every store in front of it, and one
         # store stuck in gather/D2H blocked every later load. Submit order
         # cannot overtake work already queued.
         self._load_executor = ThreadPoolExecutor(
-            max_workers=max_workers, thread_name_prefix="lmc-state-load"
+            max_workers=load_workers, thread_name_prefix="lmc-state-load"
         )
         self._store_executor = ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="lmc-state-store"
@@ -57,6 +70,9 @@ class StateOffloadTier:
         #      head-of-line coupling the two-executor split exists to remove,
         #      and saves zero HBM.
         # Do not read this as an HBM lever; it is a lane-serialisation switch.
+        # With N load threads the "never contended" default needs N + 1.
+        if int(staging_lanes) >= 2:
+            staging_lanes = max(int(staging_lanes), load_workers + max_workers)
         self._staging_budget = threading.BoundedSemaphore(max(1, int(staging_lanes)))
         self._lock = threading.Lock()
         self._done: set[str] = set()
