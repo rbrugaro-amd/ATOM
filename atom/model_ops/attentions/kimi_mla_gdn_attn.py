@@ -61,6 +61,11 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
     def __init__(self, model_runner):
         super().__init__(model_runner=model_runner)
         self._declare_draft_ctx_slots(model_runner)
+        if not envs.ATOM_K3_STATE_SEGMENTS:
+            # `StateByteCodec._put` takes the segment gather when the backend
+            # has a callable `page_unit_segments`; shadowing it with None sends
+            # the store back to `page_unit_views` + `pack`.
+            self.page_unit_segments = None
 
     def _declare_draft_ctx_slots(self, model_runner) -> None:
         """A draft that declares a pool of its own stores every token of the

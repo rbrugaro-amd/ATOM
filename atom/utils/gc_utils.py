@@ -16,6 +16,8 @@ acyclic, so reference counting takes it.
 
 import gc
 import logging
+import math
+import threading
 import time
 import types
 
@@ -201,6 +203,70 @@ def maybe_attach_gc_debug_callback(context: str) -> None:
 
     gc.callbacks.append(_log)
     logger.info("[gc] %s: debug callback attached", context)
+
+
+def gc_pause_log_threshold_ms(raw: str | None) -> float | None:
+    """`ATOM_GC_PAUSE_LOG_MS` as a threshold in ms, or None for off.
+
+    Unset, empty, non-numeric, non-finite and <= 0 all mean off: this is a
+    diagnostic, so a typo must not change what the process does beyond
+    warning once.
+    """
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("[gc] bad ATOM_GC_PAUSE_LOG_MS=%r, pause log off", raw)
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    return value
+
+
+_pause_logger = None
+
+
+def maybe_attach_gc_pause_logger(context: str) -> None:
+    """Under ``ATOM_GC_PAUSE_LOG_MS=<ms>``, log every collection that long.
+
+    The cheap counterpart of ``maybe_attach_gc_debug_callback``: one clock read
+    at each end of a pass and nothing else, so it can stay on through a
+    benchmark. It names the thread the pass ran on -- the one whose allocation
+    tripped it, and the one holding the GIL for the whole pause -- by name and
+    native id, the id a torch trace shows as ``tid``. Idempotent per process.
+    """
+    global _pause_logger
+    from atom.utils import envs
+
+    threshold = gc_pause_log_threshold_ms(envs.ATOM_GC_PAUSE_LOG_MS)
+    if threshold is None or _pause_logger is not None:
+        return
+    started = [0.0]
+
+    def _log(phase: str, info: dict) -> None:
+        if phase == "start":
+            started[0] = time.perf_counter()
+            return
+        ms = (time.perf_counter() - started[0]) * 1e3
+        if ms < threshold:
+            return
+        thread = threading.current_thread()
+        logger.warning(
+            "[gc] %s: gen-%s pause %.2f ms on thread %s (tid %d), "
+            "collected %s, uncollectable %s",
+            context,
+            info.get("generation", "?"),
+            ms,
+            thread.name,
+            threading.get_native_id(),
+            info.get("collected", "?"),
+            info.get("uncollectable", "?"),
+        )
+
+    _pause_logger = _log
+    gc.callbacks.append(_log)
+    logger.info("[gc] %s: pause logger attached (>= %.3g ms)", context, threshold)
 
 
 def _most_common(counts: dict[str, int], n: int) -> list[str]:

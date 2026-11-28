@@ -253,3 +253,37 @@ class PageUnitGeometryMixin:
                 "the unit geometry and the image size disagree"
             )
         return out
+
+    def page_unit_segments(
+        self, unit_ids: Sequence[int]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """`page_unit_views` as raw addresses and byte sizes, for the store's gather.
+
+        The same stream -- unit major, MLA row minor, trimmed to the spec's
+        `image_bytes` -- without one tensor view per (unit, row). A K3 image is
+        ~475 of those, and building them in Python is GIL time on the store
+        thread that the scheduler thread waits out (and, measured once, the
+        allocation that tripped a 426 ms gen-2 pass in that window).
+
+        Only the MLA rows, exactly like `page_unit_views`: `_page_unit_regions`
+        appends index-cache layers after them for a sparse-indexer model, which
+        the view path never gathered, so they are sliced off here to keep the
+        two paths byte-identical. `tests/test_k3_state_page_unit_segments.py`
+        asserts that equality.
+        """
+        from .mha_page_unit_geometry import mha_page_unit_segments
+
+        base, stride = self._page_unit_regions()
+        cache = self._page_unit_kv_cache()
+        rows = cache.shape[0]
+        block = self.model_runner.block_size
+        logical_blocks = (cache.shape[1] * cache.shape[2]) // block
+        runtime = getattr(self.model_runner, "state_runtime", None)
+        spec = None if runtime is None else runtime.checkpoint_spec
+        budget = int(getattr(spec, "image_bytes", 0) or 0) if spec else 0
+        return mha_page_unit_segments(
+            (base[:rows], stride[:rows]),
+            unit_ids,
+            entries=logical_blocks,
+            image_bytes=budget,
+        )
