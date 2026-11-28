@@ -551,6 +551,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_USE_FLYDSL_FP8_PREFILL_ATTN": lambda: (
         os.getenv("ATOM_USE_FLYDSL_FP8_PREFILL_ATTN", "0") == "1"
     ),
+    # With the FP8 prefill above: the cached-prefix gather writes FP8 K/V with
+    # descales bounded from the latent row norms and kv_b_proj's row norms, so
+    # they cannot clip. Lets the Triton gather (BF16 kv_b_proj, e.g. Kimi-K3)
+    # skip fused_kv_per_tensor_quant, and replaces the FlyDSL gather's 2x
+    # new-token heuristic. Needs an aiter whose Triton gather_kv_b_proj takes
+    # k_out_scale/v_out_scale; otherwise a no-op with a warning.
+    "ATOM_MLA_GATHER_FP8_OUT": lambda: _flag_env("ATOM_MLA_GATHER_FP8_OUT"),
     # QK-norm-rope-cache-quant fusion for Qwen3 dense and MoE; disabled by default.
     "ATOM_ENABLE_QK_NORM_ROPE_CACHE_QUANT_FUSION": lambda: (
         os.getenv("ATOM_ENABLE_QK_NORM_ROPE_CACHE_QUANT_FUSION", "0") == "1"

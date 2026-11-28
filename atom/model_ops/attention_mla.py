@@ -86,6 +86,8 @@ from atom.model_ops.triton_fused_mla_ctx_kv import fused_mla_ctx_norm_rope_cache
 from atom.model_ops.triton_fused_qkv_quant import (
     fused_kv_per_tensor_quant,
     fused_qkv_per_tensor_quant,
+    kv_b_proj_row_norm_maxima,
+    kv_gather_bound_descales,
 )
 from atom.model_ops.utils import (
     dynamic_per_batched_tensor_quant,
@@ -665,6 +667,13 @@ try:
 except Exception:  # noqa: BLE001 -- optional kernel; absence is the whole answer
     _FLYDSL_GATHER_AVAILABLE = False
 
+# FP8 K/V output of the Triton gather (ATOM_MLA_GATHER_FP8_OUT). An aiter
+# without it keeps the BF16 gather followed by fused_kv_per_tensor_quant.
+try:
+    from aiter.ops.triton.gather_kv_b_proj import gather_kv_b_proj_fp8_supported
+except ImportError:
+    gather_kv_b_proj_fp8_supported = None
+
 # Optional FP8 prefill backend, gated by ATOM_USE_FLYDSL_FP8_PREFILL_ATTN.
 try:
     from aiter.ops.flydsl import (
@@ -955,6 +964,13 @@ class MLAAttention(nn.Module):
         # `_kv_b_proj_gather`. None = not asked yet.
         self._flydsl_gather_ok: bool | None = None
         self._flydsl_gather_fp8_ok: bool | None = None
+        # ATOM_MLA_GATHER_FP8_OUT: the gather writes FP8 K/V with descales
+        # bounded by the latent and kv_b_proj row norms. The weight side,
+        # [max K row norm, max V row norm], is set in process_weights_after_loading;
+        # None keeps the bound off. The Triton op's FP8 support is asked once.
+        self.gather_fp8_out = bool(envs.ATOM_MLA_GATHER_FP8_OUT)
+        self._kv_b_row_norms: torch.Tensor | None = None
+        self._triton_gather_fp8_ok: bool | None = None
         if self.use_seg_mla:
             if envs.ATOM_MLA_PAGE_SIZE != _MLA_SEG_PAGE_SIZE:
                 raise RuntimeError(
@@ -1500,6 +1516,7 @@ class MLAAttention(nn.Module):
     def process_weights_after_loading(self):
         if is_rocm_aiter_fp4bmm_enabled():
             kv_b_proj_weight = get_and_maybe_dequant_weights(self.kv_b_proj)
+            self._init_gather_fp8_bound(kv_b_proj_weight)
             self.W_K, self.W_K_scale, W_V, self.W_V_scale = quark_post_load_weights(
                 self, kv_b_proj_weight, "mxfp4"
             )
@@ -1511,6 +1528,7 @@ class MLAAttention(nn.Module):
             self.W_V_scale = self.W_V_scale.transpose(-2, -1).contiguous()
         else:  # is_rocm_aiter_fp8bmm_enabled()
             kv_b_proj_weight = get_and_maybe_dequant_weights(self.kv_b_proj).T
+            self._init_gather_fp8_bound(kv_b_proj_weight.T)
             assert kv_b_proj_weight.shape == (
                 self.kv_lora_rank,
                 self.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
@@ -1636,6 +1654,30 @@ class MLAAttention(nn.Module):
         if merge_in_fp32:
             merged = merged.to(projected.dtype)
         return self.o_proj(merged.reshape(-1, self.num_heads * self.v_head_dim))
+
+    def _init_gather_fp8_bound(self, kv_b_proj_weight: torch.Tensor):
+        """Load-time half of the ATOM_MLA_GATHER_FP8_OUT bound: the largest K
+        and V row L2 norms of this rank's dequantized kv_b_proj, as an FP32 [2]
+        device tensor (see ``kv_gather_bound_descales``).
+
+        ``kv_b_proj_weight`` is (output, input). An unquantized weight comes
+        back as the raw parameter, so a shuffled one would give the norms of
+        permuted rows; that case keeps the bound off.
+        """
+        if not self.gather_fp8_out:
+            return
+        if self.kv_b_proj.quant_type.value == QuantType.No.value and getattr(
+            self.kv_b_proj.weight, "is_shuffled", False
+        ):
+            logger.warning(
+                "ATOM_MLA_GATHER_FP8_OUT=1 ignored for layer %d: the unquantized "
+                "kv_b_proj weight is shuffled, so its row norms are not available.",
+                self.layer_num,
+            )
+            return
+        self._kv_b_row_norms = kv_b_proj_row_norm_maxima(
+            kv_b_proj_weight, self.qk_nope_head_dim, self.v_head_dim
+        )
 
     def _local_q_proj(self):
         """This rank's rows of the QREP-widened q_proj, built on first use.
@@ -2186,6 +2228,9 @@ class MLAAttention(nn.Module):
         With ``kv_out_scales`` the FlyDSL epilogue writes FP8 into the first
         half of each contiguous BF16 workspace and returns the FP8 views and
         descales. BF16 output returns None so the caller quantizes separately.
+        Under ATOM_MLA_GATHER_FP8_OUT the descales are replaced by bounded ones
+        that cannot clip (``_bounded_kv_out_scales``), and the Triton op writes
+        FP8 the same way when the FlyDSL gather does not serve these tensors.
         """
         weight = self.kv_b_proj.weight
         gather_weight = _maybe_view_mxfp4_weight_for_gather(self.kv_b_proj, weight)
@@ -2235,6 +2280,10 @@ class MLAAttention(nn.Module):
                     fp8_outputs = self._flydsl_gather_fp8_ok
                     if fp8_outputs:
                         k_gather, v_gather = k_fp8, v_fp8
+                        if self._gather_fp8_bound_ok(kv_buffer):
+                            kv_out_scales = self._bounded_kv_out_scales(
+                                kv_buffer, kv_indices, k_out.shape[0]
+                            )
                         out_kwargs = {
                             "k_out_scale": kv_out_scales[0],
                             "v_out_scale": kv_out_scales[1],
@@ -2256,6 +2305,32 @@ class MLAAttention(nn.Module):
                     return k_gather, v_gather, *kv_out_scales
                 return None
 
+        fp8_views = (
+            self._triton_gather_fp8_views(
+                kv_buffer, gather_weight, weight_scale, k_out, v_out, kv_out_scales
+            )
+            if kv_out_scales is not None and self._gather_fp8_bound_ok(kv_buffer)
+            else None
+        )
+        if fp8_views is not None:
+            kv_out_scales = self._bounded_kv_out_scales(
+                kv_buffer, kv_indices, k_out.shape[0]
+            )
+            gather_kv_b_proj(
+                kv_buffer,
+                self._k_scale,
+                kv_indptr,
+                kv_indices,
+                cu_seqlens_k,
+                gather_weight,
+                weight_scale,
+                *fp8_views,
+                weight_preshuffle=preshuffled,
+                k_out_scale=kv_out_scales[0],
+                v_out_scale=kv_out_scales[1],
+            )
+            return *fp8_views, *kv_out_scales
+
         gather_kv_b_proj(
             kv_buffer,
             self._k_scale,
@@ -2268,6 +2343,83 @@ class MLAAttention(nn.Module):
             v_out,
             weight_preshuffle=preshuffled,
         )
+
+    def _gather_fp8_bound_ok(self, kv_buffer: torch.Tensor) -> bool:
+        """ATOM_MLA_GATHER_FP8_OUT is on, the weight norms exist and the
+        compressed KV is one row per token (page size 1, or the DCP AllGather
+        block), which is the row layout the bound scan reads."""
+        return (
+            self.gather_fp8_out
+            and self._kv_b_row_norms is not None
+            and kv_buffer.dim() == 3
+            and kv_buffer.shape[1] == 1
+        )
+
+    def _bounded_kv_out_scales(
+        self, kv_buffer: torch.Tensor, kv_indices: torch.Tensor, num_rows: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """K/V descales the gather of ``kv_indices[:num_rows]`` cannot clip:
+        the latent row-norm and RoPE maxima of exactly those rows against the
+        load-time kv_b_proj row norms. Device only, on the current stream.
+        For a BF16 cache the helper ignores k_scale, as aiter's gather does."""
+        return kv_gather_bound_descales(
+            kv_buffer[:, 0],
+            kv_indices,
+            num_rows,
+            self._k_scale_device,
+            self._kv_b_row_norms,
+            latent_dim=self.kv_lora_rank,
+        )
+
+    def _triton_gather_fp8_views(
+        self,
+        kv_buffer: torch.Tensor,
+        gather_weight: torch.Tensor,
+        weight_scale: torch.Tensor | None,
+        k_out: torch.Tensor,
+        v_out: torch.Tensor,
+        kv_out_scales: tuple[torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """FP8 views over the first half of the BF16 workspaces when the Triton
+        gather can write them, else None (BF16 gather, then quant). The answer
+        is fixed by the weight, the cache and the workspace layout, so aiter is
+        asked once per layer."""
+        if not all(
+            t.dtype == torch.bfloat16 and t.is_contiguous() for t in (k_out, v_out)
+        ):
+            return None
+        k_fp8, v_fp8 = (
+            t.view(torch.float8_e4m3fn).view(-1)[: t.numel()].view(t.shape)
+            for t in (k_out, v_out)
+        )
+        if self._triton_gather_fp8_ok is None:
+            self._triton_gather_fp8_ok = (
+                gather_kv_b_proj_fp8_supported is not None
+                and gather_kv_b_proj_fp8_supported(
+                    kv_buffer,
+                    gather_weight,
+                    weight_scale,
+                    k_fp8,
+                    v_fp8,
+                    k_out_scale=kv_out_scales[0],
+                    v_out_scale=kv_out_scales[1],
+                )
+            )
+            if not self._triton_gather_fp8_ok and not getattr(
+                MLAAttention, "_triton_gather_fp8_fallback_logged", False
+            ):
+                MLAAttention._triton_gather_fp8_fallback_logged = True
+                logger.warning(
+                    "ATOM_MLA_GATHER_FP8_OUT=1 requested, but %s. The cached-prefix "
+                    "Triton gather keeps BF16 output followed by FP8 quantization.",
+                    (
+                        "this aiter's Triton gather_kv_b_proj has no FP8 output"
+                        if gather_kv_b_proj_fp8_supported is None
+                        else f"it declines FP8 output for weight dtype "
+                        f"{gather_weight.dtype} and cache dtype {kv_buffer.dtype}"
+                    ),
+                )
+        return (k_fp8, v_fp8) if self._triton_gather_fp8_ok else None
 
     def _forward_prefill_cached_chunked(
         self,

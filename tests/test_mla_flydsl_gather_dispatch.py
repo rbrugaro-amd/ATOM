@@ -33,8 +33,12 @@ def _impl(**over):
         "use_flydsl_gather_kv_b_proj": True,
         "_flydsl_gather_ok": None,
         "_flydsl_gather_fp8_ok": None,
+        "gather_fp8_out": False,
+        "_kv_b_row_norms": None,
     }
-    return SimpleNamespace(**{**fields, **over})
+    impl = SimpleNamespace(**{**fields, **over})
+    impl._gather_fp8_bound_ok = MethodType(mla.MLAAttention._gather_fp8_bound_ok, impl)
+    return impl
 
 
 @pytest.fixture

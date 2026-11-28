@@ -539,3 +539,166 @@ def fused_kv_per_tensor_quant(k: torch.Tensor, v: torch.Tensor):
         num_warps=warps,
     )
     return k8, v8, scales[:1], scales[1:]
+
+
+# Bounded descales for FP8 output of the cached-prefix gather. Cauchy-Schwarz
+# bounds every expanded value: |w_j . c_t| <= ||w_j|| * ||c_t||. The margin
+# covers FP32 accumulation over the latent dimension (~2^-15 relative) and the
+# BF16 rounding of a dequantized weight (~2^-9), so the gather never clips.
+GATHER_BOUND_MARGIN = 1.0 + 2.0**-6
+_BOUND_PARTS = 512
+_BOUND_ROWS = 16
+
+
+def kv_b_proj_row_norm_maxima(
+    weight: torch.Tensor, nope_dim: int, v_dim: int
+) -> torch.Tensor:
+    """FP32 ``[max ||K row||_2, max ||V row||_2]`` of a dequantized kv_b_proj.
+
+    ``weight`` is ``[heads * (nope_dim + v_dim), latent]`` in (output, input)
+    order, unshuffled. Computed once at load time, on the weight's device.
+    """
+    if weight.ndim != 2 or weight.shape[0] % (nope_dim + v_dim):
+        raise ValueError(
+            f"kv_b_proj weight {tuple(weight.shape)} is not "
+            f"[heads * ({nope_dim} + {v_dim}), latent]"
+        )
+    rows = weight.float().reshape(-1, nope_dim + v_dim, weight.shape[1])
+    norms = torch.linalg.vector_norm(rows, dim=-1)
+    return torch.stack((norms[:, :nope_dim].amax(), norms[:, nope_dim:].amax()))
+
+
+@triton.jit(do_not_specialize=["num_rows"])
+def _kv_bound_partial(
+    Rows,
+    Indices,
+    Partial,
+    num_rows,
+    row_stride,
+    col_stride,
+    LATENT: tl.constexpr,
+    LATENT_P2: tl.constexpr,
+    ROPE: tl.constexpr,
+    ROPE_P2: tl.constexpr,
+    ROWS: tl.constexpr,
+    PARTS: tl.constexpr,
+):
+    part = tl.program_id(0)
+    lane = tl.arange(0, ROWS)
+    latent_col = tl.arange(0, LATENT_P2)
+    rope_col = tl.arange(0, ROPE_P2)
+    sumsq = tl.zeros((ROWS,), tl.float32)
+    rope = tl.zeros((ROWS,), tl.float32)
+    for start in range(part * ROWS, num_rows, PARTS * ROWS):
+        row = start + lane
+        valid = row < num_rows
+        index = tl.load(Indices + row, valid, 0).to(tl.int64)
+        base = Rows + index[:, None] * row_stride
+        # Masked lanes are zeroed after the load: FP8 has no integer `other`.
+        latent_mask = valid[:, None] & (latent_col[None, :] < LATENT)
+        c = tl.load(base + latent_col[None, :] * col_stride, latent_mask)
+        c = tl.where(latent_mask, c.to(tl.float32), 0.0)
+        sumsq = tl.maximum(sumsq, tl.sum(c * c, 1))
+        rope_mask = valid[:, None] & (rope_col[None, :] < ROPE)
+        r = tl.load(base + (LATENT + rope_col[None, :]) * col_stride, rope_mask)
+        r = tl.where(rope_mask, tl.abs(r.to(tl.float32)), 0.0)
+        rope = tl.maximum(rope, tl.max(r, 1))
+    # Every partial is written, so no initialization is needed.
+    tl.store(Partial + part, tl.max(sumsq, 0))
+    tl.store(Partial + PARTS + part, tl.max(rope, 0))
+
+
+@triton.jit
+def _kv_bound_descales(
+    Partial,
+    KScale,
+    Norms,
+    Descales,
+    PARTS: tl.constexpr,
+    SCALE: tl.constexpr,
+    APPLY_K_SCALE: tl.constexpr,
+):
+    offsets = tl.arange(0, PARTS)
+    latent = tl.sqrt_rn(tl.max(tl.load(Partial + offsets), 0))
+    rope = tl.max(tl.load(Partial + PARTS + offsets), 0)
+    if APPLY_K_SCALE:
+        scale = tl.load(KScale).to(tl.float32) * SCALE
+    else:
+        scale = SCALE
+    k = tl.maximum(latent * tl.load(Norms), rope) * scale
+    v = latent * tl.load(Norms + 1) * scale
+    tl.store(Descales, tl.maximum(k, 1e-6))
+    tl.store(Descales + 1, tl.maximum(v, 1e-6))
+
+
+def kv_gather_bound_descales(
+    kv_rows: torch.Tensor,
+    indices: torch.Tensor,
+    num_rows: int,
+    k_scale: torch.Tensor,
+    weight_norms: torch.Tensor,
+    *,
+    latent_dim: int,
+    fp8_max: float = 448.0,
+):
+    """Return ``(k_descale, v_descale)`` that the cached-prefix gather cannot clip.
+
+    ``kv_rows`` is a ``[rows, latent_dim + rope_dim]`` view of the compressed
+    KV (paged cache at page size 1, or the DCP AllGather block), and
+    ``indices[:num_rows]`` are the rows the gather reads. ``k_scale`` is the
+    cache's single-element dequant scale and ``weight_norms`` the output of
+    :func:`kv_b_proj_row_norm_maxima`. With ``L = max ||c_t||``, ``Rp = max
+    |rope|`` over those rows (raw cache units)::
+
+        k_descale = max(L * Wk, Rp) * k_scale * GATHER_BOUND_MARGIN / fp8_max
+        v_descale = L * Wv * k_scale * GATHER_BOUND_MARGIN / fp8_max
+
+    floored at 1e-6. Both are FP32 shape-[1] device tensors. Two launches on
+    the current stream; no host reads, and every output is overwritten.
+
+    A BF16 ``kv_rows`` is not dequantized, so ``k_scale`` is ignored for it
+    (taken as 1), the same rule as aiter's ``gather_kv_b_proj`` kernels.
+    """
+    if kv_rows.ndim != 2 or not 0 < latent_dim < kv_rows.shape[1]:
+        raise ValueError(
+            f"kv_rows {tuple(kv_rows.shape)} is not [rows, {latent_dim} + rope]"
+        )
+    if indices.ndim != 1 or indices.numel() < num_rows or num_rows < 0:
+        raise ValueError(f"indices {tuple(indices.shape)} has fewer than {num_rows}")
+    if k_scale.numel() != 1 or weight_norms.numel() != 2:
+        raise ValueError("k_scale must have one element and weight_norms two")
+    if weight_norms.dtype != torch.float32:
+        raise ValueError("weight_norms must be FP32")
+    if any(t.device != kv_rows.device for t in (indices, k_scale, weight_norms)):
+        raise ValueError(
+            "kv_rows, indices, k_scale and weight_norms must share a device"
+        )
+    rope_dim = kv_rows.shape[1] - latent_dim
+    partial = torch.empty((2, _BOUND_PARTS), dtype=torch.float32, device=kv_rows.device)
+    descales = torch.empty(2, dtype=torch.float32, device=kv_rows.device)
+    _kv_bound_partial[(_BOUND_PARTS,)](
+        kv_rows,
+        indices,
+        partial,
+        num_rows,
+        kv_rows.stride(0),
+        kv_rows.stride(1),
+        latent_dim,
+        triton.next_power_of_2(latent_dim),
+        rope_dim,
+        triton.next_power_of_2(rope_dim),
+        _BOUND_ROWS,
+        _BOUND_PARTS,
+        num_warps=4,
+    )
+    _kv_bound_descales[(1,)](
+        partial,
+        k_scale,
+        weight_norms,
+        descales,
+        _BOUND_PARTS,
+        GATHER_BOUND_MARGIN / fp8_max,
+        kv_rows.dtype != torch.bfloat16,
+        num_warps=4,
+    )
+    return descales[:1], descales[1:]
