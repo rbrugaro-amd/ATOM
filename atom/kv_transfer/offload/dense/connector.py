@@ -69,6 +69,7 @@ from atom.kv_transfer.offload.metadata import (
     LMCacheOffloadMetadata,
     LMCacheReqMeta,
 )
+from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -516,6 +517,14 @@ class DenseOffloadScheduler(ChunkedOffloadSchedulerBase):
         except Exception as e:  # noqa: BLE001  # optional lookup service
             logger.warning(
                 "LMCache offload scheduler: lookup client unavailable: %s", e
+            )
+        if lookup_client is not None and envs.ATOM_OFFLOAD_ASYNC_LOOKUP:
+            from atom.kv_transfer.offload.async_lookup import ThreadedLookupClient
+
+            lookup_client = ThreadedLookupClient(lookup_client)
+            logger.info(
+                "LMCache offload scheduler: lookups run on a background thread "
+                "(ATOM_OFFLOAD_ASYNC_LOOKUP)"
             )
 
         super().__init__(

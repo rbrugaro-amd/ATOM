@@ -266,11 +266,21 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         budget = envs.OFFLOAD_ASYNC_LOOKUP_DEPTH
         memo = self._tier_hit_memo or {}
         pending = client.pending_ids()
+        # A client that hands discarded pins back to the scheduler
+        # (`ThreadedLookupClient`) must not lookup an ID whose pin is still
+        # awaiting its release in this step's metadata.
+        unpin_pending = (
+            self._lookup_in_step
+            if callable(getattr(client, "pop_unpin_ids", None))
+            else ()
+        )
         for seq in seqs:
             if budget <= 0:
                 break
             sid = str(seq.id)
             if sid in pending or sid in self._lookup_results or sid in self._load_specs:
+                continue
+            if sid in unpin_pending:
                 continue
             entry = memo.get(sid)
             if entry is not None and entry[0]() is seq:
@@ -1005,6 +1015,7 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             meta.add_request(
                 self._build_load_request(seq, ls, load_operation, transfer_end)
             )
+        self._drain_released_lookups()
         meta.lookup_requests_in_step = [
             sid
             for sid in self._lookup_in_step
@@ -1287,7 +1298,47 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             or bool(getattr(self, "_save_lease_blocks", {}))
             or pending_finished_save
             or any(sid not in self._load_specs for sid in self._lookup_in_step)
+            or self._has_released_lookups()
         )
+
+    def _has_released_lookups(self) -> bool:
+        """A background lookup client still has a discarded pin to hand back.
+
+        Keeps an otherwise idle engine stepping until the release is in a
+        metadata's unpin list (`_drain_released_lookups`); a discarded lookup
+        answers within the lookup transport's timeout.
+        """
+        # Read defensively: test doubles assemble schedulers without __init__.
+        client = getattr(self, "_lookup_client", None)
+        if not callable(getattr(client, "pop_unpin_ids", None)):
+            return False
+        return bool(client.has_orphans())
+
+    def _drain_released_lookups(self) -> None:
+        """Unpin lookups a background client will never hand to admission.
+
+        Only `ThreadedLookupClient` has `pop_unpin_ids`: its discarded (aborted,
+        finished, detached) lookups pinned chunks on the workers under the
+        request's ID, and the only release is the metadata's unpin list. The
+        client returns an ID only once its lookup has answered, so the unpin
+        cannot overtake the pin.
+        """
+        # Read defensively: test doubles assemble schedulers without __init__.
+        client = getattr(self, "_lookup_client", None)
+        pop_unpins = getattr(client, "pop_unpin_ids", None)
+        if not callable(pop_unpins):
+            return
+        for sid in pop_unpins():
+            if sid not in self._lookup_in_step:
+                self._lookup_in_step.append(sid)
+        self.reconcile_detached_lookups()
+        for key, value in client.pop_counters().items():
+            key = "async_lookup_" + key
+            if key.endswith("_max_us"):
+                self._perf_bump(key, 0)
+                self._perf_counters[key] = max(self._perf_counters[key], value)
+            else:
+                self._perf_bump(key, value)
 
     def save_finished(self, req_id) -> None:
         sid = str(req_id.req_id if isinstance(req_id, SaveOperationId) else req_id)
