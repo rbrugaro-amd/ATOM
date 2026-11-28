@@ -20,7 +20,10 @@ import pytest
 from conftest import MockConfig
 from test_state_offload_index import STALE
 
-from atom.kv_transfer.disaggregation.types import KVConnectorOutput
+from atom.kv_transfer.disaggregation.types import (
+    STATE_IN_SLOTS_PARAM,
+    KVConnectorOutput,
+)
 from atom.model_engine.block_manager import (
     AdmissionProbe,
     BlockManager,
@@ -600,6 +603,82 @@ class TestHitShrink:
         assert second.state_slot != src
         # The checkpoint survives the resume, so a third request still finds it.
         assert bm.state.lookup(h) == src
+
+
+def pd_receive(token_ids, *, whole_state=True):
+    """A P/D consumer's request: its prompt KV and state come from a producer."""
+    seq = stateful_seq(token_ids)
+    seq.kv_transfer_params = {"do_remote_prefill": True}
+    if whole_state:
+        seq.kv_transfer_params[STATE_IN_SLOTS_PARAM] = True
+    return seq
+
+
+class TestPdReceiveWithWholeState:
+    """A decode node reuses its cached prefix when the state arrives whole.
+
+    The consumer never prefills, so it never checkpoints, and the state gate
+    would refuse every hit. A producer whose SLOT transfer carries the whole
+    per-request state makes the gate moot: the cached blocks are reused, only
+    the delta is received, and the state slot is fresh for the remote write.
+    """
+
+    def test_the_whole_hit_is_reused_without_a_checkpoint(self):
+        bm = make_block_manager(ckpt_config())
+        run_prompt(bm, stateful_seq(list(range(40))))
+
+        second = pd_receive(list(range(40)))
+        # 10 blocks of prompt, the last never reused -> the full 9-block hit,
+        # where a local prefill of the same prompt gets 0 (test above).
+        assert bm.can_allocate(second) == 9
+        bm.allocate(second, 9)
+        assert second.num_cached_tokens == 9 * bm.hash_block_size
+        # Nothing to resume from: the producer writes the state into this slot.
+        assert second.state_fork_src == -1
+        assert second.state_slot >= 0
+
+    def test_a_published_checkpoint_is_not_restored_under_the_remote_state(self):
+        bm = make_block_manager(ckpt_config())
+        first = stateful_seq(list(range(40)))
+        publish_at_boundary(bm, first)
+        boundary = bm.checkpoint_limit(first)
+        # The rest of the prompt as a second chunk: cached blocks past the
+        # checkpoint.
+        first.num_cached_tokens = boundary
+        bm.hash_blocks(first, first.num_prompt_tokens - boundary)
+        publisher_has_read_its_source(bm)
+        assert bm.can_allocate(stateful_seq(list(range(40)))) * BLOCK == boundary
+
+        second = pd_receive(list(range(40)))
+        # Past the checkpoint: the gate stops a local prefill at its boundary.
+        assert bm.can_allocate(second) == 9
+        bm.allocate(second, 9)
+        assert second.state_fork_src == -1
+
+    def test_paged_checkpoints_queue_no_restore(self):
+        bm = make_block_manager(paged_copy_config(), state_runtime=PAGED_COPY_RUNTIME)
+        run_prompt(bm, stateful_seq(list(range(40))))
+
+        second = pd_receive(list(range(40)))
+        bm.allocate(second, bm.can_allocate(second))
+        assert second.num_cached_tokens == 9 * bm.hash_block_size
+        assert bm.paged_state_checkpoints.store.take_restore_ops() == ()
+
+    def test_a_producer_without_whole_state_keeps_the_gate(self):
+        bm = make_block_manager(ckpt_config())
+        run_prompt(bm, stateful_seq(list(range(40))))
+
+        assert bm.can_allocate(pd_receive(list(range(40)), whole_state=False)) == 0
+
+    def test_a_local_prefill_keeps_the_gate_once_the_receive_is_queued(self):
+        # The connector clears do_remote_prefill once the receive is queued; a
+        # later re-admission (preemption) is a local recompute and must gate.
+        bm = make_block_manager(ckpt_config())
+        run_prompt(bm, stateful_seq(list(range(40))))
+
+        seq = pd_receive(list(range(40)))
+        seq.kv_transfer_params["do_remote_prefill"] = False
+        assert bm.can_allocate(seq) == 0
 
 
 # ── Capacity: checkpoints live on the free list, never hold it back ────────

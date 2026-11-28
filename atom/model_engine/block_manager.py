@@ -22,6 +22,7 @@ from atom.distributed.kv_events import (
     BlockStored,
     KVCacheEvent,
 )
+from atom.kv_transfer.disaggregation.types import STATE_IN_SLOTS_PARAM
 from atom.kv_transfer.offload.load_math import chunk_floor, tier_load_tokens
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_block_pool import KVBlockPool, make_block_pool
@@ -1347,10 +1348,18 @@ class BlockManager:
         # so a boundary is only resumable where somebody checkpointed the state.
         # `_gated_hit` settles the two gates jointly; neither can be applied to
         # the other's answer.
-        resumable = self._gated_hit(seq, compressed_hit, block_hashes)
-        # A checkpoint far below the compressed hit loses to a bounded replay,
-        # which keeps the whole hit and rebuilds the state at its end.
-        num_cached_blocks = self._replay_hit(seq, compressed_hit, resumable)
+        if self.receives_whole_state(seq):
+            # A P/D receive gets its state whole from the producer, so no
+            # boundary needs a checkpoint: the whole compressed hit is reused
+            # and only the delta past it is received.
+            seq.replays_hit = seq.replay_kv_load = False
+            resumable = num_cached_blocks = compressed_hit
+        else:
+            resumable = self._gated_hit(seq, compressed_hit, block_hashes)
+            # A checkpoint far below the compressed hit loses to a bounded
+            # replay, which keeps the whole hit and rebuilds the state at its
+            # end.
+            num_cached_blocks = self._replay_hit(seq, compressed_hit, resumable)
         # Instrumentation: the pre-gate hit, so EngineStats can separate reuse
         # the gates declined (compressed_hit - num_cached_blocks) from reuse
         # lost to compressed eviction (everything above compressed_hit).
@@ -1750,15 +1759,36 @@ class BlockManager:
                 return -1
         return h
 
+    @staticmethod
+    def receives_whole_state(seq: Sequence) -> bool:
+        """Whether `seq` is a P/D receive whose per-request state arrives whole.
+
+        Its producer's SLOT transfer writes the state as of the prompt end
+        (`STATE_IN_SLOTS_PARAM`), so nothing here resumes or rebuilds it: any
+        cached KV prefix is reusable without a checkpoint at its boundary, and
+        only the PAGE delta past it has to be received. The connector slices
+        the transfer by the same rule (`MooncakeConnectorScheduler.
+        _receive_prefix`).
+        """
+        if not seq.has_per_req_cache:
+            return False
+        params = seq.kv_transfer_params or {}
+        return bool(
+            params.get("do_remote_prefill") and params.get(STATE_IN_SLOTS_PARAM)
+        )
+
     def _state_resume_hash(self, seq: Sequence, joint_hash: int, hit_hash: int) -> int:
         """The hash whose state `seq` resumes from, or -1 for none.
 
         The joint boundary when there is one (above the HBM hit by
         construction), else the HBM hit's last block. A replay rebuilds the
-        state instead of restoring it, so it resumes from none.
+        state instead of restoring it, so it resumes from none, and so does a
+        P/D receive whose state arrives whole (`receives_whole_state`).
         """
         if joint_hash != -1:
             return joint_hash
+        if self.receives_whole_state(seq):
+            return -1
         return -1 if self.tier_resume_replays(seq) else hit_hash
 
     def lower_hit_to_chunk(

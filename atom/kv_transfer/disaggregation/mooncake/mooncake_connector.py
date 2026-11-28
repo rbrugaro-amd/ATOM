@@ -93,6 +93,7 @@ from atom.kv_transfer.disaggregation.types import (
     INDEX_CACHE_FP4_PREFIX,
     INDEX_CACHE_ROLE,
     MLA_KV_ROLE,
+    STATE_IN_SLOTS_PARAM,
     ConnectorCompletion,
     ConnectorMetadata,
     KVConnectorOutput,
@@ -459,7 +460,14 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         # A full transfer still pairs blocks at this ratio: the producer
         # checks its source count against the destination count by it.
         factor = self.dcp_size // geometry[1]
-        if seq.has_per_req_cache:
+        # Per-request state is not covered by a PAGE delta. It may skip the
+        # cached prefix only when the producer's SLOT transfer brings the whole
+        # state, which the block manager's admission then relied on too
+        # (`BlockManager.receives_whole_state`): the two must agree, or the
+        # transfer writes over prefix blocks this request shares.
+        if seq.has_per_req_cache and not (seq.kv_transfer_params or {}).get(
+            STATE_IN_SLOTS_PARAM
+        ):
             return 0, factor
         return num_cached_blocks, factor
 
@@ -795,6 +803,11 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             # its allocation overwrites local_slot_index with the destination.
             "remote_slot_index": final_state_slot,
             "prefix_cache_hit_tokens": getattr(seq, "prefix_cache_hit_tokens", 0),
+            # One TP producer writes the request's whole per-request state from
+            # its final slot, whatever PAGE delta the consumer asks for. Under
+            # PP each stage serves a pre-sliced page table instead, so PP keeps
+            # the full transfer.
+            STATE_IN_SLOTS_PARAM: self.pp_size == 1,
         }
         logger.debug(
             "[PD-STATE-SLOT] producer-finished transfer_id=%s final_src_slot=%d",
