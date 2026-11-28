@@ -201,6 +201,35 @@ def _is_e8m0_blockscale(
     )
 
 
+def _routed_mxfp4_source(
+    quant_config: QuantizationConfig | None, prefixes: tuple[str, ...]
+) -> torch.dtype | None:
+    """ATOM_K3_ROUTED_MXFP4: the pre-#2776 latent routed projections.
+
+    The checkpoint stores `routed_expert_{up,down}_proj` in BF16, which
+    `QuantizationConfig` now keeps unquantized. When the checkpoint's own
+    scheme for them is MXFP4 per_1x32, drop them from that set so they resolve
+    to it again, and return BF16 as their source dtype: the Linear loads the
+    BF16 weight and quantizes it to MXFP4 after load. None (stay BF16) otherwise.
+    """
+    if quant_config is None:
+        return None
+    from atom.model_loader.weight_utils import checkpoint_layer_key
+
+    keys = {checkpoint_layer_key(p) for p in prefixes}
+    stored = quant_config._stored_unquantized
+    quant_config._stored_unquantized = stored - keys
+    for p in prefixes:
+        spec = quant_config.get_layer_quant_config(p)
+        if not (
+            spec.quant_type == QuantType.per_1x32
+            and spec.quant_dtype == getattr(torch, "float4_e2m1fn_x2", None)
+        ):
+            quant_config._stored_unquantized = stored
+            return None
+    return torch.bfloat16
+
+
 class SituAndMul(nn.Module):
     def __init__(
         self,
@@ -459,11 +488,17 @@ class KimiSparseMoeBlock(nn.Module):
         if self.use_latent_moe:
             down_proj_prefix = f"{prefix}.routed_expert_down_proj"
             up_proj_prefix = f"{prefix}.routed_expert_up_proj"
+            routed_source = (
+                _routed_mxfp4_source(quant_config, (down_proj_prefix, up_proj_prefix))
+                if envs.ATOM_K3_ROUTED_MXFP4
+                else None
+            )
             self.routed_expert_down_proj = ReplicatedLinear(
                 config.hidden_size,
                 self.moe_hidden_size,
                 bias=False,
                 quant_config=quant_config,
+                source_quant_dtype=routed_source,
                 prefix=down_proj_prefix,
             )
             self.routed_expert_up_proj = ReplicatedLinear(
@@ -471,6 +506,7 @@ class KimiSparseMoeBlock(nn.Module):
                 config.hidden_size,
                 bias=False,
                 quant_config=quant_config,
+                source_quant_dtype=routed_source,
                 prefix=up_proj_prefix,
             )
             up_proj_quant_type, up_proj_quant_dtype = effective_layer_quant(
