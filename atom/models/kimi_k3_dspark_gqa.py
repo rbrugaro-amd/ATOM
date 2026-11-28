@@ -4,10 +4,12 @@
 
 `RadixArk/Kimi-K3-DSpark` (a SpecForge DFlash checkpoint): the same
 block-parallel draft and Markov head as `kimi_k3_dspark.py`, on 5 Qwen3-style
-GQA layers instead of MLA. As there, the checkpoint's confidence head is not
-loaded, so the draft returns no confidence. `embed_tokens` and `lm_head` are
-shared from the target. The fusion width is ``len(target_layer_ids)`` (5), not
-the config's ``num_target_layers`` (the target's depth).
+GQA layers instead of MLA. The checkpoint's confidence head is loaded only for
+DSpark varlen verify ([endpoints-local], see `KimiK3DSparkGQA.head_and_sample`);
+otherwise, as there, the draft returns no confidence. `embed_tokens` and
+`lm_head` are shared from the target. The fusion width is
+``len(target_layer_ids)`` (5), not the config's ``num_target_layers`` (the
+target's depth).
 
 Each layer attends non-causally over the cached context K/V followed by the
 block's own K/V, with q/k RMS-normed per head BEFORE rope. The norms run here,
@@ -53,6 +55,7 @@ from atom.model_ops.linear import (
 )
 from atom.models.dspark_draft import (
     AllocationCap,
+    DSparkConfidenceHead,
     DSparkDraftModel,
     DSparkGQADecoderLayer,
     KVCacheBinding,
@@ -364,9 +367,11 @@ class KimiK3DSparkGQA(DSparkDraftModel):
     # their names.
     weights_mapper = WeightsMapper(orig_to_new_prefix={"norm.": "final_norm."})
 
-    # confidence_head predicts a per-position accept probability and is used at
-    # training time (and by SGLang for adaptive block length); ATOM runs a fixed
-    # block, so it is never read. embed_tokens / lm_head are the target's.
+    # confidence_head predicts a per-position accept probability. Only the
+    # varlen verify planner (`--dspark-config {"varlen_verify": true}`) reads
+    # it ([endpoints-local]); otherwise it stays unloaded, so upstream's
+    # `confidence_schedule` / `ragged` still get None on K3. embed_tokens /
+    # lm_head are the target's.
     skip_weight_prefixes: ClassVar[list[str]] = [
         "confidence_head.",
         "embed_tokens.",
@@ -379,6 +384,19 @@ class KimiK3DSparkGQA(DSparkDraftModel):
         # BF16 only: `--online_quant_config` would otherwise re-quantize every
         # draft linear its exclude list misses.
         quant_config = draft_quant_config(config, draft="Kimi-K3 DSpark GQA")
+        # [endpoints-local] Load the checkpoint's confidence head for varlen
+        # verify only: an instance copy of the skip list drops it.
+        # confidence_schedule is deliberately not a trigger (unvalidated
+        # q-bucket/ragged truncation on K3; upstream leaves it None).
+        dspark = getattr(atom_config, "dspark", None)
+        wants_confidence = bool(getattr(dspark, "varlen_verify", False))
+        self.emits_confidence = wants_confidence and bool(
+            getattr(config, "enable_confidence_head", False)
+        )
+        if self.emits_confidence:
+            self.skip_weight_prefixes = [
+                p for p in self.skip_weight_prefixes if p != "confidence_head."
+            ]
 
         self.config = config
         self.vocab_size = int(config.vocab_size)
@@ -415,6 +433,22 @@ class KimiK3DSparkGQA(DSparkDraftModel):
         )
         _check_rope_covers(int(atom_config.max_model_len), self._rope_max_row + 1)
         self.init_block_fields(config)
+        # [endpoints-local] Registered right after `markov_head` so the order
+        # dummy init walks stays stable. The checkpoint's projection has a bias
+        # (`confidence_head.proj.bias` [1]); the upstream default has none.
+        self.confidence_head = (
+            DSparkConfidenceHead(
+                self.hidden_size, int(config.dspark_markov_rank), bias=True
+            )
+            if self.emits_confidence
+            else None
+        )
+        if wants_confidence:
+            logger.info(
+                "DSpark GQA draft confidence head: %s (enable_confidence_head=%s)",
+                "loaded" if self.emits_confidence else "absent",
+                getattr(config, "enable_confidence_head", None),
+            )
 
         # Bound by `share_with_target`.
         self.embed_tokens = None
@@ -607,3 +641,26 @@ class KimiK3DSparkGQA(DSparkDraftModel):
         # the last T of a max-length context, whose drafts cannot be verified
         # anyway (`_check_rope_covers`).
         return positions.clamp(max=self._rope_max_row)
+
+    def head_and_sample(
+        self, out, anchor_ids: torch.Tensor, num_draft: int, *, greedy: bool = False
+    ):
+        """[endpoints-local] The base head, plus the confidence when the head
+        is loaded. Both the greedy and the sampled (lossless) block emit it: the
+        proposer reads it from whichever pass ran this step.
+
+        ``c_k = sigmoid(w^T [h_k ; W1[x_{k-1}]] + b)``, where ``h_k`` is the
+        post-norm block output the LM head reads (``block_backbone``'s return)
+        and ``x_{k-1}`` the token draft k was sampled after (the anchor for
+        k = 0).
+        """
+        bs = anchor_ids.shape[0]
+        base_logits = self.lm_head(out).view(bs, num_draft, -1)
+        draft_ids = self._sample_block(base_logits, anchor_ids, greedy)
+        if self.confidence_head is None:
+            return draft_ids, None
+        prev_ids = torch.cat([anchor_ids.view(bs, 1), draft_ids[:, :-1]], dim=1)
+        # The head concatenates its two inputs, so they must share a dtype.
+        markov = self.markov_head.markov_w1(prev_ids.long()).to(out.dtype)
+        confidence = self.confidence_head(out.view(bs, num_draft, -1), markov)
+        return draft_ids, confidence

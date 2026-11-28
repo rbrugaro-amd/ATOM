@@ -1664,3 +1664,57 @@ def test_split_read_at_an_allocation_edge_matches_the_uncapped_reference(
     torch.testing.assert_close(
         o_split.float(), ref, atol=_SPLIT_TOL[kv_dtype], rtol=5e-2
     )
+
+
+# [endpoints-local] Confidence head (0008 varlen verify).
+
+
+def _confidence_draft(monkeypatch, with_head, bs=2, T=3, hidden=8, rank=4, V=11):
+    """A bare KimiK3DSparkGQA carrying only what `head_and_sample` reads."""
+    import torch
+    from torch import nn
+
+    mod = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    torch.manual_seed(0)
+    draft = object.__new__(mod.KimiK3DSparkGQA)
+    nn.Module.__init__(draft)
+    draft.lm_head = nn.Linear(hidden, V, bias=False)
+    draft.markov_head = types.SimpleNamespace(markov_w1=nn.Embedding(V, rank))
+    draft.confidence_head = (
+        mod.DSparkConfidenceHead(hidden, rank, bias=True) if with_head else None
+    )
+    ids = torch.randint(0, V, (bs, T))
+    monkeypatch.setattr(
+        mod.KimiK3DSparkGQA,
+        "_sample_block",
+        lambda self, logits, anchor, greedy=False: ids,
+    )
+    return draft, ids, torch.randn(bs * T, hidden), torch.randint(0, V, (bs,))
+
+
+@pytest.mark.parametrize("greedy", [False, True])
+def test_gqa_draft_confidence_scores_each_draft_from_its_predecessor(
+    monkeypatch, greedy
+):
+    """c_k = sigmoid(w^T [h_k ; W1[x_{k-1}]] + b), x_{-1} = the anchor, on
+    both the greedy and the sampled head."""
+    import torch
+
+    draft, ids, out, anchor = _confidence_draft(monkeypatch, with_head=True)
+    bs, T = ids.shape
+    got_ids, conf = draft.head_and_sample(out, anchor, T, greedy=greedy)
+    assert torch.equal(got_ids, ids)
+    prev = torch.cat([anchor.view(bs, 1), ids[:, :-1]], dim=1)
+    x = torch.cat(
+        [out.view(bs, T, -1), draft.markov_head.markov_w1(prev)], dim=-1
+    ).float()
+    proj = draft.confidence_head.proj
+    ref = torch.sigmoid(x @ proj.weight.float().t() + proj.bias.float()).squeeze(-1)
+    assert conf.shape == (bs, T) and conf.dtype == torch.float32
+    torch.testing.assert_close(conf, ref)
+
+
+def test_gqa_draft_without_confidence_head_returns_none(monkeypatch):
+    draft, ids, out, anchor = _confidence_draft(monkeypatch, with_head=False)
+    got_ids, conf = draft.head_and_sample(out, anchor, ids.shape[1])
+    assert conf is None and got_ids is ids

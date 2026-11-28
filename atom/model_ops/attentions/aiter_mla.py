@@ -1142,9 +1142,14 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         sparse_decode: bool = False,
         is_cp_round_robin: bool = False,
         prefix: str = "",
+        varlen: bool = False,
     ):
         """Plan the persistent MLA kernel's work over the ``prefix`` buffers
-        (``ub{i}_`` for a micro-batch); return the plan's buffers by name."""
+        (``ub{i}_`` for a micro-batch); return the plan's buffers by name.
+
+        ``varlen``: per-request query lengths differ (each at most
+        ``max_q_len``), so the planner reads them from ``cu_seqlens_q``
+        (``uni_seqlen_qo=-1``) and tiles only the rows that exist."""
         if self.kv_shuffled:
             return {}
         assert num_reject_tokens is None or num_reject_tokens.shape[0] >= bs, (
@@ -1152,10 +1157,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             f"but this asks for {bs}; the update kernel loads one per work item "
             f"below `cu_num`, unconditionally"
         )
+        assert not (varlen and only_update), "varlen needs the full metadata build"
         split_params = {
             "kv_granularity": max(self.block_size, 16),
             "max_seqlen_qo": max_q_len,
-            "uni_seqlen_qo": max_q_len,
+            "uni_seqlen_qo": -1 if varlen else max_q_len,
             "fast_mode": 1,
             "max_split_per_batch": _MLA_SPLIT_BUDGET_AUTO,
         }
@@ -3361,6 +3367,16 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             num_blocks = cdiv(context_lens, self.model_runner.block_size)
             block_tables = [bt[:n] for bt, n in zip(block_tables, num_blocks)]
         _, lengths, cu_seqlens_q = self.decode_spans(batch)
+        varlen = self._varlen_step(batch, max_seqlen_q)
+        if varlen:
+            # Varlen verify: request i forwards the FIRST `lengths[i]` tokens of
+            # the `max_seqlen_q` rectangle, so its KV ends `max_seqlen_q -
+            # lengths[i]` before the rectangle's. From here on every
+            # per-sequence length (positions, slots, kv_indptr, the DCP local
+            # lens, g_kv_indptr) is the KV this step actually ends at.
+            context_lens = context_lens - (
+                max_seqlen_q - np.asarray(lengths, dtype=context_lens.dtype)
+            )
         positions = decode_positions(context_lens, lengths, cu_seqlens_q)
 
         # Before the slots, not after: `slot_mapping` reads this packed table.
@@ -3458,6 +3474,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 np.where(local_context_lens > 0, self.block_size, 0),
                 local_last,
             )
+        elif varlen and self.block_size != 1:
+            # The shifted context's last page, not the rectangle's.
+            var["kv_last_page_lens"].np[:scheduled_bs] = (
+                context_lens - 1
+            ) % self.block_size + 1
         else:
             var["kv_last_page_lens"].np[:scheduled_bs] = (
                 batch.last_block_num_tokens if self.block_size != 1 else 1
@@ -3624,16 +3645,26 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             # that padded nothing reaches here with the two equal, and then this
             # is a no-op -- but eager no longer implies that, since a DP-unified
             # batch pads off the graph path too.
-            meta_bs = scheduled_bs if cp_round_robin else running_bs
+            # A varlen verify step (`_varlen_step`) plans over its real
+            # requests too, off `cu_seqlens_q` (`uni_seqlen_qo=-1`): the padded
+            # tail carries no query rows.
+            varlen = self._varlen_step(batch, max_seqlen_q)
+            meta_bs = scheduled_bs if cp_round_robin or varlen else running_bs
             ctx_mla_ps = self.set_mla_persistent_worker_buffers(
-                meta_bs, max_seqlen_q, is_cp_round_robin=cp_round_robin
+                meta_bs,
+                max_seqlen_q,
+                is_cp_round_robin=cp_round_robin,
+                varlen=varlen,
             )
             # The plan lays each sequence's queries `max_seqlen_q` rows apart
             # (`uni_seqlen_qo`); planned off `cu_seqlens_q` instead, aiter's
-            # kernel still misreads some shapes.
+            # kernel still misreads some shapes. Varlen verify is the one
+            # ragged decode admitted here: it plans with `uni_seqlen_qo=-1` on
+            # a dense, non-sparse MLA (`_varlen_step` refuses anything else).
             _, lengths, _ = self.decode_spans(batch)
             if (
                 ctx_mla_ps
+                and not varlen
                 and not query_is_uniform(lengths, max_seqlen_q)
                 and self._decode_runs_persistent()
             ):
@@ -3648,6 +3679,23 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             attn_metadata, scheduled_bs, max_seqlen_q, batch.total_tokens_num
         )
         attn_metadata.mtp_index_rows = self._mtp_index_rows(attn_metadata.index_rows)
+
+    def _varlen_step(self, batch: ScheduledBatch, max_seqlen_q: int) -> bool:
+        """Whether this decode is a DSpark varlen verify step: the scheduler
+        planned it (`batch.varlen_lens`) and `ModelRunner._varlen_apply`
+        trimmed each request to the FIRST `num_scheduled_tokens[i]` tokens of
+        the `max_seqlen_q` rectangle. Dense MLA only."""
+        if (
+            max_seqlen_q <= 1
+            or batch.is_dummy_run
+            or getattr(batch, "varlen_lens", None) is None
+        ):
+            return False
+        if self.is_sparse or self._publishes_dcp_local_lens:
+            raise NotImplementedError(
+                "varlen verify supports dense MLA only (no sparse indexer)"
+            )
+        return True
 
     def _decode_runs_persistent(self) -> bool:
         """Whether any MLA layer decodes on the persistent kernel over the
@@ -3805,6 +3853,59 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             # A capture runs a full synthetic batch: nothing is padded.
             scheduled_tokens=scheduled_tokens,
             running_tokens=scheduled_tokens,
+        )
+        return attn_metadata, context
+
+    def build_for_varlen_capture(self, seqlens_q: np.ndarray):
+        """Capture metadata for one varlen verify graph: `len(seqlens_q)`
+        sequences holding `seqlens_q.sum()` query tokens, each 1..mtp_k+1.
+
+        The caller has already published `cu_seqlens_q` (`publish_query_metadata`)
+        and written the positions. The KV side is the rectangular capture's
+        layout (`publish_capture_layout`): one key a request, so the split-KV
+        loop terminates; replay overwrites all of it. The persistent plan reads
+        the ragged `cu_seqlens_q` (`uni_seqlen_qo=-1`), as a varlen step's does.
+        """
+        if self.is_sparse or self._indexer_fp4 or self._publishes_dcp_local_lens:
+            raise NotImplementedError("varlen verify capture: dense MLA only")
+        self._check_metadata_writable("mla_csr")
+        var = self.model_runner.forward_vars
+        max_q_len = var["mtp_k"] + 1
+        bs = len(seqlens_q)
+        num_tokens = int(seqlens_q.sum())
+        self.publish_capture_layout(bs, max_q_len)
+        cp_round_robin = self.dcp_world_size > 1
+        ctx_mla_ps = self.set_mla_persistent_worker_buffers(
+            bs, max_q_len, is_cp_round_robin=cp_round_robin, varlen=True
+        )
+        attn_metadata = AttentionMetaData(
+            slot_mapping=var["slot_mapping"].gpu[:num_tokens],
+            context_lens=var["context_lens"].gpu[:bs],
+            block_tables=var["block_tables"].gpu[:bs],
+            max_seqlen_q=max_q_len,
+            cu_seqlens_q=var["cu_seqlens_q"].gpu[: bs + 1],
+            kv_indptr=var["kv_indptr"].gpu[: bs + 1],
+            kv_indices=var["kv_indices"].gpu,
+            kv_last_page_lens=var["kv_last_page_lens"].gpu[:bs],
+            **ctx_mla_ps,
+        )
+        attn_metadata.dtype_q = self.dtype_q
+        attn_metadata.g_kv_indptr = (
+            var["g_kv_indptr"].gpu[: bs + 1] if cp_round_robin else None
+        )
+        self._build_token_block_tables(attn_metadata, num_tokens, max_q_len)
+        self._attach_selection(attn_metadata)
+        attn_metadata.index_rows = self._decode_index_rows(
+            attn_metadata, bs, max_q_len, num_tokens
+        )
+        attn_metadata.mtp_index_rows = self._mtp_index_rows(attn_metadata.index_rows)
+        context = Context(
+            positions=var["positions"].copy_to_gpu(num_tokens),
+            is_prefill=False,
+            scheduled_bs=bs,
+            running_bs=bs,
+            scheduled_tokens=num_tokens,
+            running_tokens=num_tokens,
         )
         return attn_metadata, context
 

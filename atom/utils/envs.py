@@ -900,6 +900,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # default; needs an aiter with ROCm/aiter#6954 under TP; where it arms,
     # ATOM_ENABLE_RELAXED_MTP is refused. See docs/model_ops_guide.md.
     "ATOM_SPEC_LOSSLESS_SAMPLING": lambda: _flag_env("ATOM_SPEC_LOSSLESS_SAMPLING"),
+    # DSpark varlen verify (`--dspark-config {"varlen_verify": true}`): print
+    # one `[VARLEN-DEBUG verify]` line per varlen decode step on TP rank 0 --
+    # per-request lengths, total vs rectangular tokens, the graph replayed and
+    # the planning confidence. Host-only, no device copy. Off by default; the
+    # 30 s `varlen verify:` interval summary is always logged.
+    "ATOM_VARLEN_DEBUG": lambda: _flag_env("ATOM_VARLEN_DEBUG"),
+    # With ATOM_VARLEN_DEBUG=1, print one line per this many varlen steps.
+    "ATOM_VARLEN_DEBUG_EVERY": lambda: int(os.getenv("ATOM_VARLEN_DEBUG_EVERY", "1")),
     # Replicate the vocab embedding on every TP rank (full table per rank, purely
     # local lookup) instead of TP-sharding it — eliminates the post-embedding
     # all-reduce. Applies to BOTH the main/target model and the speculative draft
