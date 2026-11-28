@@ -86,6 +86,10 @@ def _log_no_decode_checkpoints() -> None:
         "beyond conv and SSM that a decode boundary's image does not rebuild."
     )
 
+# How `prepare_num_accepted_tokens` publishes the row (ATOM_K3_NUM_ACC_ASYNC,
+# read once): "" = one blocking copy, "0" = reset plus per-request stores,
+# "1" = one non-blocking copy. See the envs entry.
+_NUM_ACC_ASYNC = envs.ATOM_K3_NUM_ACC_ASYNC
 
 _GDN_SSM_DTYPES = {
     "fp32": torch.float32,
@@ -1554,6 +1558,15 @@ class GDNStateMixin(PoolRowsMixin):
         `CpuGpuBuffer` is not used: its GPU half would be per PP ring slot,
         while this destination is one tensor shared by every slot.
         """
+        if _NUM_ACC_ASYNC == "0":
+            # ATOM_K3_NUM_ACC_ASYNC=0: reset plus one blocking scalar store
+            # per request (the pre-#2590 path Kimi-K3 C1 was verified with).
+            self.num_accepted_tokens.fill_(1)
+            if self.model_runner.tokenID_processor.num_bonus is None:
+                return
+            for idx, nb in enumerate(self.model_runner.tokenID_processor.num_bonus):
+                self.num_accepted_tokens[idx] = nb + 1
+            return
         num_bonus = self.model_runner.tokenID_processor.num_bonus
         if num_bonus is None:
             self.num_accepted_tokens.fill_(1)
@@ -1565,6 +1578,11 @@ class GDNStateMixin(PoolRowsMixin):
         # collapses ~20 min into a C128 run (3.0 -> 1.5 toks/fwd), i.e. the
         # pageable source is read after it is gone or rewritten. One blocking
         # copy still replaces the per-request ones #2590 removed.
+        if _NUM_ACC_ASYNC == "1":
+            # ATOM_K3_NUM_ACC_ASYNC=1: #2590's non-blocking copy (the path
+            # Kimi-K3 C4/C8/C16 were verified with).
+            self.num_accepted_tokens.copy_(torch.from_numpy(host), non_blocking=True)
+            return
         self.num_accepted_tokens.copy_(torch.from_numpy(host), non_blocking=False)
 
     def prepare_gdn_metadata(
