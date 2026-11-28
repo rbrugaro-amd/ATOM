@@ -10,6 +10,8 @@ from aiter.ops.triton.softmax import softmax
 from aiter.ops.triton.topk import topk
 from torch import nn
 
+from atom.utils import envs
+
 # Try to import aiter top-k/top-p sampling ops
 try:
     import aiter.ops.sampling  # noqa: F401
@@ -30,6 +32,12 @@ _NATIVE_SAMPLING_WARNING_ISSUED = False
 
 # Epsilon value for numerical stability and to prevent division by 0
 SAMPLER_EPS = 1e-10
+
+# ATOM_SPEC_BONUS_FUSED: read once, at import. Off (the default), the module
+# does not even import `bonus_sample` and every path below is unchanged.
+_BONUS_FUSED = envs.ATOM_SPEC_BONUS_FUSED
+if _BONUS_FUSED:
+    from atom.model_ops.bonus_sample import bonus_temperature_sample
 
 
 def _apply_greedy_tokens(
@@ -203,6 +211,16 @@ class Sampler(nn.Module):
 
         # No Top-K Top-P parameters, perform temperature-based sampling
         if not self._needs_filtering(top_ks, top_ps):
+            if _BONUS_FUSED and needs_independent_noise and logits.is_cuda:
+                # Same noise draw as `_temperature_sample`, then the race and
+                # the greedy override in two vocab-tiled launches.
+                num_tokens, vocab_size = logits.shape
+                exponential = torch.empty(
+                    (num_tokens, vocab_size), dtype=torch.float, device=logits.device
+                ).exponential_(1)
+                return bonus_temperature_sample(
+                    logits, temperatures, exponential, self.eps, SAMPLER_EPS
+                )
             if needs_independent_noise:
                 return self._independent_noise_sample(logits, temperatures)
             sampled = self._temperature_sample(logits, temperatures)

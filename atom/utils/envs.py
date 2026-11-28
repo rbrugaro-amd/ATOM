@@ -909,6 +909,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # default; needs an aiter with ROCm/aiter#6954 under TP; where it arms,
     # ATOM_ENABLE_RELAXED_MTP is refused. See docs/model_ops_guide.md.
     "ATOM_SPEC_LOSSLESS_SAMPLING": lambda: _flag_env("ATOM_SPEC_LOSSLESS_SAMPLING"),
+    # "1": an unfiltered `Sampler` draw with per-row noise (the spec-decode
+    # bonus of every verify step that is not all-greedy, and n>1 fan-out) runs
+    # as two vocab-tiled Triton launches (`model_ops/bonus_sample.py`) instead
+    # of aiter's one-program-per-row `mixed_sample_outer_exponential` plus the
+    # argmax/where greedy override (~45 us at 4 rows on MI355X). Same
+    # exponential_ noise draw (same generator, same shape) and the same race,
+    # argmax softmax(logit / max(T, 1e-5)) / (E + eps), so the same
+    # distribution; greedy rows are bit-identical (lowest-id argmax); a
+    # sampling row can pick differently only on a near-exact fp32 tie of its two
+    # best keys. Filtered (top-k/top-p) and all-greedy batches are untouched.
+    # `--sampler-independent-noise` feeds the same per-row-noise condition.
+    # Kimi-K3 C1-C8. Read once, when `model_ops/sampler.py` is imported.
+    "ATOM_SPEC_BONUS_FUSED": lambda: (os.getenv("ATOM_SPEC_BONUS_FUSED", "0") == "1"),
     # DSpark varlen verify (`--dspark-config {"varlen_verify": true}`): print
     # one `[VARLEN-DEBUG verify]` line per varlen decode step on TP rank 0 --
     # per-request lengths, total vs rectangular tokens, the graph replayed and
