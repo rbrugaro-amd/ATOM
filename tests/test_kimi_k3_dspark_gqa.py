@@ -1237,3 +1237,430 @@ def test_block_writes_and_reads_stay_inside_the_allocated_blocks():
     draft.prepare_paged_block(None, None, pos, slots, ctx, [1, 2], 2, vblock)
     assert slots.tolist() == [[10, 11, -1], [20, 21, 22], [-1, -1, -1]]
     assert ctx.tolist() == [vblock, 8, 1 + T]
+
+
+# -- [endpoints-local] ATOM_K3_DRAFT_ATTN: the split-KV read ------------------
+
+
+class _StubAllocCap:
+    """`AllocationCap.apply` without the pinned staging and CUDA event."""
+
+    def apply(self, allocated_pages, scheduled_bs, block_positions, slots, unit):
+        import torch
+
+        alloc = torch.tensor(
+            [max(p, 1) * unit for p in allocated_pages[:scheduled_bs]]
+            + [unit] * (block_positions.shape[0] - scheduled_bs),
+            dtype=torch.int32,
+        )
+        slots.masked_fill_(block_positions >= alloc.view(-1, 1), -1)
+        return alloc
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_split_read_leaves_the_context_uncapped_but_drops_the_writes(split):
+    """The split read takes `[0, ctx_lens - T)` = `[0, anchor + 1)` from the
+    pool, always allocated, and the T block keys from k/v; capping ctx_lens at
+    the allocation would cut real prefix keys there. The writes past the
+    allocation are dropped either way."""
+    import torch
+
+    m = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    draft = m.KimiK3DSparkGQA.__new__(m.KimiK3DSparkGQA)
+    draft._alloc_cap = _StubAllocCap()
+    if split:
+        draft._split_block_kv = True
+    vblock, T = 1024, 3
+    pos = torch.tensor([[vblock - 2, vblock - 1, vblock], [5, 6, 7], [1, 2, 3]])
+    slots = torch.tensor([[10, 11, 12], [20, 21, 22], [-1, -1, -1]])
+    ctx = torch.tensor([vblock + 1, 8, 1 + T], dtype=torch.int32)
+    draft.prepare_paged_block(None, None, pos, slots, ctx, [1, 2], 2, vblock)
+    assert slots.tolist() == [[10, 11, -1], [20, 21, 22], [-1, -1, -1]]
+    assert ctx.tolist() == [vblock + 1 if split else vblock, 8, 1 + T]
+
+
+@pytest.mark.parametrize("q_max", [None, 448.0])
+def test_split_read_takes_the_block_keys_from_the_bf16_k_v(q_max):
+    """The block's own keys go to the split read as `k_ext`/`v_ext` (the
+    pre-cache k/v, not saturated), the pool at the unit scale, and q is
+    saturated in place only when the read casts it to the fp8 pool."""
+    import torch
+
+    m = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    bs, T, hq, hkv, d = 2, 3, 4, 2, 8
+    seen = {}
+
+    def split_read(q, kc, vc, bt, kv_lens, o, sm, kf, vf, kd, vd, k_ext, v_ext):
+        seen.update(q=q.clone(), kv_lens=kv_lens, sm=sm, kf=kf, vf=vf)
+        seen.update(k_ext=k_ext, v_ext=v_ext, kd=kd)
+        o.fill_(1.0)
+        return o
+
+    one = torch.ones(1)
+    attn = types.SimpleNamespace(
+        num_heads=hq,
+        num_kv_heads=hkv,
+        head_dim=d,
+        split_read=split_read,
+        _split_q_max=q_max,
+        block_attn=types.SimpleNamespace(softmax_scale=d**-0.5),
+        kv=types.SimpleNamespace(k_scale=one, v_scale=one),
+    )
+    q = torch.randn(bs * T, hq * d)
+    q[0, 0] = 1e4
+    k = torch.randn(bs * T, hkv * d) * 1e3
+    v = torch.randn(bs * T, hkv * d)
+    md = types.SimpleNamespace(
+        block_tables=torch.zeros(bs, 4, dtype=torch.int32),
+        context_lens=torch.tensor([10, 20, 99], dtype=torch.int32),
+    )
+    o = m.KimiK3DSparkGQAAttention._attend_split_kv(attn, q, k, v, md, None, None)
+    assert o.shape == (bs * T, hq * d) and bool((o == 1).all())
+    assert seen["kv_lens"].tolist() == [10, 20]
+    assert (seen["kf"], seen["vf"], seen["kd"]) == (1.0, 1.0, one)
+    assert seen["sm"] == d**-0.5
+    assert torch.equal(seen["k_ext"].reshape(bs * T, -1), k)
+    assert torch.equal(seen["v_ext"].reshape(bs * T, -1), v)
+    assert seen["q"][0, 0, 0].item() == (1e4 if q_max is None else q_max)
+
+
+class _SplitLayer:
+    def __init__(self):
+        self.self_attn = types.SimpleNamespace(split_read=None, q_max=None)
+        self.self_attn.use_split_read = self._use
+
+    def _use(self, split, q_max):
+        self.self_attn.split_read, self.self_attn.q_max = split, q_max
+
+
+def _split_wiring(monkeypatch, mode, kv_dtype, supports=True):
+    import torch
+
+    m = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    splitkv = pytest.importorskip("atom.model_ops.attentions.dspark_draft_attn_splitkv")
+    built = []
+
+    def create(mode, device, max_bs=0):
+        cls = {
+            "split_kv": splitkv.DSparkDraftSplitKV,
+            "split_kv_fast": splitkv.DSparkDraftSplitKVFast,
+            "split_kv_bf16": splitkv.DSparkDraftSplitKVBf16,
+        }[mode]
+        split = cls.__new__(cls)  # no device query
+        split.max_bs = max_bs
+        built.append(split)
+        return split
+
+    monkeypatch.setattr(splitkv, "create_dspark_draft_attn", create)
+    if mode is None:
+        monkeypatch.delenv("ATOM_K3_DRAFT_ATTN", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_K3_DRAFT_ATTN", mode)
+    draft = types.SimpleNamespace(layers=[_SplitLayer() for _ in range(5)])
+    # TP8 of the RadixArk checkpoint: 8 q / 2 kv heads of 64, block 5.
+    attn = types.SimpleNamespace(
+        num_heads=8, num_kv_heads=2, head_dim=64 if supports else 48
+    )
+    block_attn = types.SimpleNamespace(kv_dtype=getattr(torch, kv_dtype), casts_q=True)
+    cfg = types.SimpleNamespace(
+        max_num_seqs=64,
+        speculative_config=types.SimpleNamespace(num_speculative_tokens=5),
+    )
+    m.KimiK3DSparkGQA._use_split_read(draft, cfg, attn, block_attn)
+    return draft, built
+
+
+def test_unset_keeps_the_upstream_read(monkeypatch):
+    draft, built = _split_wiring(monkeypatch, None, "float8_e4m3fn")
+    assert not built and not getattr(draft, "_split_block_kv", False)
+    assert all(layer.self_attn.split_read is None for layer in draft.layers)
+
+
+@pytest.mark.parametrize(
+    "mode, kv_dtype, q_max",
+    [
+        ("split_kv_fast", "float8_e4m3fn", 448.0),
+        ("split_kv", "float8_e4m3fn", 448.0),
+        ("split_kv_bf16", "float8_e4m3fn", None),
+        ("split_kv_fast", "bfloat16", None),
+    ],
+)
+def test_split_mode_shares_one_read_across_the_layers(
+    monkeypatch, mode, kv_dtype, q_max
+):
+    draft, built = _split_wiring(monkeypatch, mode, kv_dtype)
+    assert len(built) == 1 and built[0].max_bs == 64
+    assert draft._split_block_kv is True
+    for layer in draft.layers:
+        assert layer.self_attn.split_read is built[0]
+        assert layer.self_attn.q_max == q_max
+
+
+def test_split_mode_refuses_a_geometry_it_has_no_read_for(monkeypatch):
+    with pytest.raises(ValueError, match="ATOM_K3_DRAFT_ATTN=split_kv_fast"):
+        _split_wiring(monkeypatch, "split_kv_fast", "bfloat16", supports=False)
+
+
+def _split_reference(q_pre, q_blk, k_pool, v_pool, block_tables, pre_lens, k, v, scale):
+    """What the split read computes, in fp32: request ``b``'s T rows attend
+    pool keys ``[0, pre_lens[b])`` (gathered slot by slot from the table)
+    and then the block's own T keys from the bf16 ``k``/``v``, all
+    bidirectionally. ``q_pre`` is the q the prefix dot sees (cast to an fp8
+    pool where the read casts it), ``q_blk`` the q of the block dot."""
+    import torch
+
+    bs = pre_lens.shape[0]
+    rows, hq, d = q_pre.shape
+    hkv, E = k_pool.shape[2], k_pool.shape[1]
+    T, g = rows // bs, hq // hkv
+    out = torch.empty(rows, hq, d, dtype=torch.float32, device=q_pre.device)
+    for b in range(bs):
+        n = int(pre_lens[b])
+        pos = torch.arange(n, device=q_pre.device)
+        ent = block_tables[b, pos // E].long()
+        blk = slice(b * T, (b + 1) * T)
+        kp, vp = k_pool[ent, pos % E].float(), v_pool[ent, pos % E].float()
+        kb, vb = k[blk].float(), v[blk].float()  # [T, hkv, d]
+        qp = q_pre[blk].float().view(T, hkv, g, d)
+        qb = q_blk[blk].float().view(T, hkv, g, d)
+        s = torch.cat(
+            [
+                torch.einsum("thgd,nhd->thgn", qp, kp),
+                torch.einsum("thgd,nhd->thgn", qb, kb),
+            ],
+            dim=-1,
+        )
+        p = torch.softmax(s * scale, dim=-1)
+        o = torch.einsum("thgn,nhd->thgd", p, torch.cat([vp, vb], dim=0))
+        out[blk] = o.reshape(T, hq, d)
+    return out
+
+
+def _split_gpu_layer(monkeypatch, mode, kv_dtype, block_attn):
+    """One real `KimiK3DSparkGQAAttention`'s read state, wired by the real
+    `KimiK3DSparkGQA._use_split_read` (the real `create_dspark_draft_attn`
+    and q_max choice) at the TP8 draft geometry: 8 q / 2 kv heads of 64."""
+    import functools
+
+    import torch
+
+    m = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    one = torch.ones(1, dtype=torch.float32, device="cuda")
+    layer = types.SimpleNamespace(
+        num_heads=8,
+        num_kv_heads=2,
+        head_dim=64,
+        block_attn=block_attn,
+        kv=types.SimpleNamespace(k_scale=one, v_scale=one),
+        split_read=None,
+        _split_q_max=None,
+    )
+    layer.use_split_read = functools.partial(
+        m.KimiK3DSparkGQAAttention.use_split_read, layer
+    )
+    draft = types.SimpleNamespace(layers=[types.SimpleNamespace(self_attn=layer)])
+    cfg = types.SimpleNamespace(
+        max_num_seqs=8,
+        speculative_config=types.SimpleNamespace(num_speculative_tokens=7),
+    )
+    monkeypatch.setenv("ATOM_K3_DRAFT_ATTN", mode)
+    with torch.device("cuda"):
+        m.KimiK3DSparkGQA._use_split_read(draft, cfg, layer, block_attn)
+    assert layer.split_read is not None and draft._split_block_kv
+    return m, layer
+
+
+def _split_gpu_case(kv_dtype, far_entries):
+    """Upstream's FLASH pool fixture (`test_unified_block_read_matches_the_
+    bidirectional_reference`): T 7, 1024-token entries, shuffled entry ids,
+    optionally past entry 16384, and one lane that gives each block key the
+    weight of ~50 prefix keys, so a block key read from the wrong row (k_ext
+    row order) or the wrong request moves the output far past fp8 noise."""
+    import torch
+
+    dev = torch.device("cuda")
+    torch.manual_seed(0)
+    bs, T, hkv, g, d, E, W = 3, 7, 2, 4, 64, 1024, 4
+    hq = hkv * g
+    base = 16383 if far_entries else 0
+    ids = (base + torch.randperm(bs * W)).view(bs, W).to(torch.int32)
+    block_tables = ids.to(dev)
+    k_pool = torch.randn(base + bs * W + 1, E, hkv, d, device=dev, dtype=torch.bfloat16)
+    v_pool = torch.randn_like(k_pool)
+    k_pool[..., 0] -= 4
+    q = torch.randn(bs * T, hq, d, device=dev, dtype=torch.bfloat16)
+    q[..., 0] += 4
+    k = torch.randn(bs * T, hkv, d, device=dev, dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    k[..., 0] += 4
+    if kv_dtype == "fp8":
+        from aiter import dtypes
+
+        pool_dtype = dtypes.fp8
+    else:
+        pool_dtype = torch.bfloat16
+    k_pool, v_pool = k_pool.to(pool_dtype), v_pool.to(pool_dtype)
+    return {
+        "dev": dev,
+        "bs": bs,
+        "T": T,
+        "hkv": hkv,
+        "hq": hq,
+        "d": d,
+        "E": E,
+        "W": W,
+        "q": q,
+        "k": k,
+        "v": v,
+        "k_pool": k_pool,
+        "v_pool": v_pool,
+        "block_tables": block_tables,
+    }
+
+
+def _gpu_block_read(c, max_model_len):
+    dba = _fold_mod()
+    return dba.DSparkGQABlockAttention(
+        c["dev"],
+        max_bs=8,
+        max_model_len=max_model_len,
+        num_heads=c["hq"],
+        num_kv_heads=c["hkv"],
+        block_rows=c["T"],
+        head_size=c["d"],
+        block_size=c["E"],
+        kv_dtype=c["k_pool"].dtype,
+        softmax_scale=c["d"] ** -0.5,
+    )
+
+
+def _slots(block_tables, positions, E):
+    """``[bs, T]`` pool slots of ``positions``, through the entry table."""
+    import torch
+
+    ent = torch.gather(block_tables.long(), 1, positions // E)
+    return ent * E + positions % E
+
+
+# Tolerances on O(1) outputs. The fp8 pool runs the prefix dots at fp8 (q and
+# p cast) in split_kv/split_kv_fast, and the upstream read does the same on
+# gfx950; upstream's own read measured max 3.7e-2 (fp8) / 1.3e-2 (bf16)
+# against its fp32 reference on this fixture. NOT yet measured for the split
+# reads on n1113: widen only with a measurement.
+_SPLIT_TOL = {"fp8": 6e-2, "bf16": 2.5e-2}
+
+
+@pytest.mark.parametrize("mode", ["split_kv", "split_kv_fast", "split_kv_bf16"])
+@pytest.mark.parametrize("kv_dtype", ["bf16", "fp8"])
+@pytest.mark.parametrize("far_entries", [False, True])
+def test_split_read_matches_the_upstream_read_and_the_fp32_reference(
+    monkeypatch, mode, kv_dtype, far_entries
+):
+    """Away from any allocation edge the split read and upstream's
+    `DSparkGQABlockAttention` read the same keys, so through the real layer
+    (`_write_kv`, then `_attend_split_kv` / `_attend_non_causal`) on
+    upstream's pool layout, both sit on the fp32 bidirectional reference and
+    on each other. The split read's reference takes the block keys from the
+    bf16 k/v (not read back from the pool) and casts q only for the prefix
+    dot, and only where the mode casts it."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    pytest.importorskip("aiter")
+    c = _split_gpu_case(kv_dtype, far_entries)
+    bs, T, E = c["bs"], c["T"], c["E"]
+    block_attn = _gpu_block_read(c, c["W"] * E)
+    m, layer = _split_gpu_layer(monkeypatch, mode, kv_dtype, block_attn)
+    Attn = m.KimiK3DSparkGQAAttention
+
+    # Requests of different lengths, one ending mid-entry, all inside W.
+    ctx = torch.tensor([3 * E + 5, E - 1, 2 * E], dtype=torch.int32, device=c["dev"])
+    pos = ctx.view(bs, 1).long() - T + torch.arange(T, device=c["dev"])
+    slots = _slots(c["block_tables"], pos, E).view(-1)
+    k_pool, v_pool = c["k_pool"], c["v_pool"]
+    Attn._write_kv(layer, c["k"], c["v"], slots, k_pool, v_pool)
+    md = types.SimpleNamespace(block_tables=c["block_tables"], context_lens=ctx)
+    q = c["q"].reshape(bs * T, -1)
+
+    o_split = Attn._attend_split_kv(
+        layer, q.clone(), c["k"], c["v"], md, k_pool, v_pool
+    ).view(bs * T, c["hq"], c["d"])
+    o_up = Attn._attend_non_causal(layer, q.clone(), md, k_pool, v_pool).view_as(
+        o_split
+    )
+
+    q_max = layer._split_q_max
+    assert (q_max is not None) == (kv_dtype == "fp8" and mode != "split_kv_bf16")
+    q3 = c["q"]
+    q_pre = q3.clamp(-q_max, q_max).to(k_pool.dtype).to(q3.dtype) if q_max else q3
+    args = (k_pool, v_pool, c["block_tables"], ctx - T, c["k"], c["v"])
+    ref = _split_reference(q_pre, q3, *args, c["d"] ** -0.5)
+    tol = _SPLIT_TOL[kv_dtype]
+    torch.testing.assert_close(o_split.float(), ref, atol=tol, rtol=5e-2)
+    # Both reads carry their own fp8 rounding (the upstream one also reads
+    # the block keys back quantized), hence twice the reference tolerance.
+    torch.testing.assert_close(o_split.float(), o_up.float(), atol=2 * tol, rtol=5e-2)
+
+
+@pytest.mark.parametrize("mode", ["split_kv", "split_kv_fast", "split_kv_bf16"])
+@pytest.mark.parametrize("kv_dtype", ["bf16", "fp8"])
+def test_split_read_at_an_allocation_edge_matches_the_uncapped_reference(
+    monkeypatch, mode, kv_dtype
+):
+    """A block that runs past its request's allocation: the real
+    `prepare_paged_block` drops the writes there and, in split mode, leaves
+    `context_lens` uncapped, so the split read still attends every prefix
+    key and all T block keys (from k/v). Compared only with the uncapped
+    fp32 reference: upstream's capped read differs here by design. The
+    entry past the allocation (another request's) is left untouched."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU: pinned staging and a CUDA event")
+    pytest.importorskip("aiter")
+    c = _split_gpu_case(kv_dtype, far_entries=False)
+    bs, T, E = c["bs"], c["T"], c["E"]
+    block_attn = _gpu_block_read(c, c["W"] * E)
+    m, layer = _split_gpu_layer(monkeypatch, mode, kv_dtype, block_attn)
+    Attn = m.KimiK3DSparkGQAAttention
+    draft = m.KimiK3DSparkGQA.__new__(m.KimiK3DSparkGQA)
+    draft._alloc_cap = gpu_stack_import("atom.models.dspark_draft").AllocationCap(
+        8, "cuda"
+    )
+    draft._split_block_kv = True
+
+    # Request 0 holds 2 entries and its block starts 3 rows before their end,
+    # so 4 of its 7 rows fall in column 2, request 1's entry. Requests 1 and 2
+    # stay inside the W entries they hold.
+    ctx = torch.tensor([2 * E - 3 + T, E - 1, 2 * E], dtype=torch.int32, device="cuda")
+    allocated = [2, c["W"], c["W"]]
+    bt = c["block_tables"].clone()
+    bt[0, 2] = bt[1, 0]
+    pos = ctx.view(bs, 1).long() - T + torch.arange(T, device="cuda")
+    slots = _slots(bt, pos, E)
+    draft.prepare_paged_block(None, bt, pos, slots, ctx, allocated, bs, E)
+    assert slots[0].tolist()[3:] == [-1] * 4
+    assert ctx.tolist() == [2 * E - 3 + T, E - 1, 2 * E]
+
+    k_pool, v_pool = c["k_pool"], c["v_pool"]
+    # Request 0's dropped rows would land at the head of request 1's first
+    # entry; request 1's own block rows sit at its tail (E - 1 - T onward).
+    foreign = k_pool[bt[1, 0].long(), : E - 1 - T].clone()
+    Attn._write_kv(layer, c["k"], c["v"], slots.view(-1), k_pool, v_pool)
+    after = k_pool[bt[1, 0].long(), : E - 1 - T]
+    assert torch.equal(after.view(torch.uint8), foreign.view(torch.uint8))
+
+    md = types.SimpleNamespace(block_tables=bt, context_lens=ctx)
+    q = c["q"].reshape(bs * T, -1)
+    o_split = Attn._attend_split_kv(
+        layer, q.clone(), c["k"], c["v"], md, k_pool, v_pool
+    ).view(bs * T, c["hq"], c["d"])
+
+    q_max = layer._split_q_max
+    q3 = c["q"]
+    q_pre = q3.clamp(-q_max, q_max).to(k_pool.dtype).to(q3.dtype) if q_max else q3
+    ref = _split_reference(
+        q_pre, q3, k_pool, v_pool, bt, ctx - T, c["k"], c["v"], c["d"] ** -0.5
+    )
+    torch.testing.assert_close(
+        o_split.float(), ref, atol=_SPLIT_TOL[kv_dtype], rtol=5e-2
+    )

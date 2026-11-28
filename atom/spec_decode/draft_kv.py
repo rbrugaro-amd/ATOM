@@ -1,4 +1,5 @@
 import logging
+import os
 from dataclasses import dataclass
 from functools import partial
 
@@ -13,6 +14,31 @@ logger = logging.getLogger("atom")
 # This pool's one row space. Named, not a geometry: `make_kv_pool` already
 # settled the draft's geometry, and there is only ever the one.
 DRAFT_KV_ROWS = "draft_kv"
+
+
+def draft_block_attn_mode() -> str | None:
+    """[endpoints-local] The split-KV read `ATOM_K3_DRAFT_ATTN` arms, or None.
+
+    Unset or `aiter` keeps upstream's `DSparkGQABlockAttention` read. `split_kv`
+    is SGLang's verify read bit for bit; `split_kv_fast` has its dtypes but its
+    own split partition and rounding; `split_kv_bf16` is `split_kv_fast` with
+    its prefix dots in bf16. All three read the block's own T keys from the
+    bf16 pre-cache k/v rather than back out of the pool.
+    """
+    mode = os.getenv("ATOM_K3_DRAFT_ATTN", "aiter").strip().lower()
+    if mode in ("", "aiter", "verify"):
+        return None
+    if mode not in _DRAFT_ATTN_MODES:
+        raise ValueError(
+            f"ATOM_K3_DRAFT_ATTN={mode!r}: expected aiter or one of "
+            f"{', '.join(_DRAFT_ATTN_MODES)}"
+        )
+    return mode
+
+
+#: `dspark_draft_attn_splitkv.MODES` minus its own `aiter_ua`, spelled out so
+#: parsing the env var does not import triton.
+_DRAFT_ATTN_MODES = ("split_kv", "split_kv_fast", "split_kv_bf16")
 
 
 # The methods whose proposer calls `draft_kv_builder`; the others (MTP, ngram) run
