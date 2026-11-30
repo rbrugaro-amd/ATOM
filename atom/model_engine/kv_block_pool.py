@@ -65,6 +65,12 @@ class KVBlockPool(ABC):
     #: a sequence back while `fetch_pending`), rather than `fetch` in line.
     async_fetch: bool = False
 
+    #: Whether a sequence held back for `fetch_async` bounds how far the
+    #: scheduler looks past it (as a tier lookup in flight does). False for a
+    #: pool whose copy lands within a step or two whatever is admitted behind
+    #: it: the requests after it then need not wait their turn.
+    fetch_bounds_lookahead: bool = True
+
     # ------------------------------- counts -------------------------------- #
     @property
     @abstractmethod

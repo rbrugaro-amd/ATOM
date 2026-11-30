@@ -108,6 +108,9 @@ class HostTierBlockPool(BlockPool):
 
     shares_content = True
     async_fetch = True
+    # A copy from host memory lands within a step or two; the requests behind
+    # the one waiting for it are admitted meanwhile.
+    fetch_bounds_lookahead = False
 
     def __init__(
         self,

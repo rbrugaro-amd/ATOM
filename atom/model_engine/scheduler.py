@@ -2058,6 +2058,8 @@ class Scheduler:
                 # Phase 2 parks it among the prefix waiters until its prefix
                 # lands from another rank's pool. Asking starts that copy, as
                 # a walk below would, so the probe reports what Phase 2 does.
+                if not self.block_manager.kv.fetch_bounds_lookahead:
+                    continue
                 lookup_skips -= 1
                 if lookup_skips < 0:
                     break
@@ -3165,6 +3167,10 @@ class Scheduler:
             # admitting it now would recompute what is about to land.
             if self.block_manager.shared_prefix_pending(seq):
                 prefix_waiters.append(seq)
+                if not self.block_manager.kv.fetch_bounds_lookahead:
+                    # Like an early load in flight: it keeps its place and
+                    # spends none of the bypass budget of those behind it.
+                    early_waiting += 1
                 continue
 
             admission_ready = getattr(self.kv_connector, "admission_ready", None)
