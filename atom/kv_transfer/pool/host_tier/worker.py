@@ -183,12 +183,15 @@ class HostTierWorker:
             stream = self._thread_stream()
             staging = self._thread_staging()
             dev_blocks = blocks.to(self._device)
+            # Device temporaries of the queued copies, kept until the stream
+            # has run them.
+            pending: list[torch.Tensor] = []
             if save:
                 with torch.cuda.stream(stream):
                     for view, stage in zip(self._views, staging):
-                        stage[:n].copy_(
-                            view.index_select(0, dev_blocks), non_blocking=True
-                        )
+                        gathered = view.index_select(0, dev_blocks)
+                        pending.append(gathered)
+                        stage[:n].copy_(gathered, non_blocking=True)
                 stream.synchronize()
                 for arena, stage in zip(self._arenas, staging):
                     arena.index_copy_(0, slots, stage[:n])
@@ -201,11 +204,9 @@ class HostTierWorker:
                     torch.index_select(arena, 0, slots, out=stage[:n])
                 with torch.cuda.stream(stream):
                     for view, stage in zip(self._views, staging):
-                        view.index_copy_(
-                            0,
-                            dev_blocks,
-                            stage[:n].to(self._device, non_blocking=True),
-                        )
+                        uploaded = stage[:n].to(self._device, non_blocking=True)
+                        pending.append(uploaded)
+                        view.index_copy_(0, dev_blocks, uploaded)
                     if self._checksums is not None:
                         landed = sum(
                             view.index_select(0, dev_blocks).sum(
