@@ -116,6 +116,6 @@ def test_verify_fails_a_load_whose_bytes_changed_in_host_memory():
     worker = HostTierWorker(views, host_blocks=2, verify=True)
     assert run(worker, HostTierOps("s", saves=((0, 0), (1, 1)))) == {"s": True}
     assert run(worker, HostTierOps("ok", loads=((1, 0),))) == {"ok": True}
-    worker._arenas[0][1] ^= 0xFF  # the arena row of slot 1 is damaged
+    worker._arena[1] ^= 0xFF  # the arena row of slot 1 is damaged
     assert run(worker, HostTierOps("bad", loads=((0, 1),))) == {"bad": False}
     worker.close()

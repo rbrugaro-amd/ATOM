@@ -86,6 +86,8 @@ class _Fetch:
     failed: bool = False
     dispatched: bool = False
     deadline: float = 0.0
+    # (chain hash, tokens) of a fetch that waits for room, in chain order.
+    plan: list[tuple[int, array.array]] = field(default_factory=list)
 
 
 def _digest(token_ids) -> int:
@@ -102,8 +104,18 @@ class HostTierBlockPool(BlockPool):
                        requests that are running.
     `max_pending`      blocks with a copy queued or in flight; past it a
                        released block is simply not saved.
-    `fetch_timeout_s`  how long a request waits for its prefix; past it the
-                       request goes on without (and receives the blocks).
+    `fetch_timeout_s`  how long a request waits for its prefix once the copy
+                       has blocks; past it the request goes on without (and
+                       receives the blocks).
+    `max_fetch_blocks` blocks that copies in may hold at once (default: an
+                       eighth of the pool).
+    `fetch_wait_s`     how long a fetch may wait for room before it is given
+                       up. A fetch starts only when the pool has room for the
+                       whole request, so a request that cannot run yet holds
+                       no blocks.
+    `landed_hold_s`    how long blocks that came back stay held for the
+                       request that asked, so that nothing evicts them between
+                       landing and its admission.
     """
 
     shares_content = True
@@ -121,6 +133,10 @@ class HostTierBlockPool(BlockPool):
         max_pending: int = 4096,
         max_batch_blocks: int = 256,
         fetch_timeout_s: float = 20.0,
+        max_fetch_blocks: int | None = None,
+        fetch_wait_s: float = 60.0,
+        fetch_reserve_blocks: int = 4,
+        landed_hold_s: float = 2.0,
         clock: Callable[[], float] = time.monotonic,
         **kwargs,
     ):
@@ -132,6 +148,17 @@ class HostTierBlockPool(BlockPool):
         self.max_pending = max(1, int(max_pending))
         self.max_batch_blocks = max(1, int(max_batch_blocks))
         self.fetch_timeout_s = float(fetch_timeout_s)
+        self.max_fetch_blocks = max(
+            1, int(max_fetch_blocks) if max_fetch_blocks else num_blocks // 8
+        )
+        self.fetch_wait_s = float(fetch_wait_s)
+        self.fetch_reserve_blocks = max(0, int(fetch_reserve_blocks))
+        self.landed_hold_s = float(landed_hold_s)
+        # Fetches waiting for room, oldest first.
+        self._deferred: OrderedDict[Hashable, _Fetch] = OrderedDict()
+        # Blocks that came back, still held for their request: (blocks, until).
+        self._landed_holds: list[tuple[list[int], float]] = []
+        self._held_landed: set[int] = set()
         self._clock = clock
         # hash -> entry, least recently used first.
         self._tier: OrderedDict[int, _Entry] = OrderedDict()
@@ -169,6 +196,8 @@ class HostTierBlockPool(BlockPool):
             "fetch_no_room": 0,
             "fetch_token_mismatch": 0,
             "fetch_timed_out": 0,
+            "fetch_waited": 0,
+            "fetch_wait_expired": 0,
         }
         self._next_log = 0.0
 
@@ -181,7 +210,9 @@ class HostTierBlockPool(BlockPool):
     @property
     def pending_blocks(self) -> int:
         """Blocks held for a copy that has not been reported yet."""
-        return len(self._held_for_save) + len(self._held_for_load)
+        return (
+            len(self._held_for_save) + len(self._held_for_load) + len(self._held_landed)
+        )
 
     def has_pending_ops(self) -> bool:
         """Whether a copy is queued or in flight (work for the rank workers)."""
@@ -214,6 +245,7 @@ class HostTierBlockPool(BlockPool):
             and block_id not in self._raw_unit_owner
             and block_id not in self._held_for_save
             and block_id not in self._held_for_load
+            and block_id not in self._held_landed
         ):
             entry = self._tier.get(block.hash)
             if entry is not None:
@@ -274,39 +306,69 @@ class HostTierBlockPool(BlockPool):
             run.append((h, entry, tokens))
         if not run:
             return False
-        room = len(self._free) - self.min_free_blocks
-        if room <= 0:
-            self.stats["fetch_no_room"] += 1
-            return False
-        # A leading run is all a prefix hit can use, so a short one is still
-        # worth having.
-        del run[room:]
         fetch = _Fetch(owner)
         for h, entry, tokens in run:
-            block_id = self._take_free()
-            if block_id < 0:  # `room` said otherwise; stop rather than assert
-                break
-            self.allocate(block_id)  # evicts what it held; ref_count is 1
-            self._held_for_load.add(block_id)
-            entry.readers += 1
-            self._tier.move_to_end(h)
+            entry.readers += 1  # its slot is not recycled while this waits
             if not isinstance(tokens, array.array):
                 tokens = array.array("i", tokens)
-            fetch.blocks.append((block_id, h, tokens))
-            self._load_queue.append((block_id, entry.slot, fetch))
-        if not fetch.blocks:
-            return False
-        fetch.deadline = self._clock() + self.fetch_timeout_s
+            fetch.plan.append((h, tokens))
+        fetch.deadline = self._clock() + self.fetch_wait_s
         self._fetches[owner] = fetch
+        self._deferred[owner] = fetch
         self.stats["fetches"] += 1
-        self.stats["fetch_blocks"] += len(fetch.blocks)
+        self._start_deferred()
+        if owner in self._deferred:
+            self.stats["fetch_waited"] += 1
         return True
+
+    def _start_deferred(self) -> None:
+        """Give blocks to the waiting fetches the pool has room for.
+
+        Room for the whole request, not only its prefix: a request that could
+        not be admitted anyway must not sit on blocks the running ones need.
+        """
+        for owner, fetch in list(self._deferred.items()):
+            n = len(fetch.plan)
+            held = len(self._held_for_load)
+            if held and held + n > self.max_fetch_blocks:
+                continue
+            room = len(self._free) - self.min_free_blocks
+            if n + self.fetch_reserve_blocks > room:
+                self.stats["fetch_no_room"] += 1
+                continue
+            del self._deferred[owner]
+            for h, tokens in fetch.plan:
+                entry = self._tier.get(h)
+                block_id = self._take_free() if entry is not None else -1
+                if block_id < 0:
+                    break  # a leading run is still a prefix
+                self.allocate(block_id)  # evicts what it held; ref_count is 1
+                self._held_for_load.add(block_id)
+                self._tier.move_to_end(h)
+                fetch.blocks.append((block_id, h, tokens))
+                self._load_queue.append((block_id, entry.slot, fetch))
+            # Entries past what was taken are no longer read.
+            for h, _ in fetch.plan[len(fetch.blocks) :]:
+                self._unread(h)
+            fetch.plan = []
+            if not fetch.blocks:
+                self._fetches.pop(owner, None)
+                continue
+            fetch.deadline = self._clock() + self.fetch_timeout_s
+            self.stats["fetch_blocks"] += len(fetch.blocks)
+
+    def _unread(self, h: int) -> None:
+        entry = self._tier.get(h)
+        if entry is not None and entry.readers:
+            entry.readers -= 1
 
     def fetch_pending(self, owner: Hashable) -> bool:
         return owner in self._fetches
 
     def poll_fetches(self) -> None:
+        self._release_landed()
         self._expire_fetches()
+        self._start_deferred()
         landed, self._landed = self._landed, []
         for fetch in landed:
             if self._fetches.get(fetch.owner) is fetch:
@@ -319,11 +381,35 @@ class HostTierBlockPool(BlockPool):
                 if not fetch.failed:
                     self.publish(block_id, h, tokens)
                     self.stats["fetch_blocks_landed"] += 1
-                # Lets go of the pool's reference: indexed, it joins the
-                # cached blocks; failed, it has no hash and is vacant again.
-                super().free(block_id)
+            ids = [b for b, _, _ in fetch.blocks]
             if fetch.failed:
                 self.stats["fetch_failed"] += 1
+            elif self.landed_hold_s > 0:
+                # Indexed, and held a little longer: the request that asked is
+                # admitted in the pass this poll opens, and until it has
+                # claimed them nothing else may be handed these blocks.
+                self._held_landed.update(ids)
+                self._landed_holds.append((ids, self._clock() + self.landed_hold_s))
+                continue
+            # Lets go of the pool's reference: indexed, a block joins the
+            # cached ones; failed, it has no hash and is vacant again.
+            for block_id in ids:
+                super().free(block_id)
+
+    def _release_landed(self) -> None:
+        """Let go of landed blocks their request has claimed, or did not."""
+        if not self._landed_holds:
+            return
+        now = self._clock()
+        keep = []
+        for ids, until in self._landed_holds:
+            if now < until and self.blocks[ids[0]].ref_count == 1:
+                keep.append((ids, until))
+                continue
+            for block_id in ids:
+                self._held_landed.discard(block_id)
+                super().free(block_id)
+        self._landed_holds = keep
 
     def _expire_fetches(self) -> None:
         if not self._fetches:
@@ -332,8 +418,14 @@ class HostTierBlockPool(BlockPool):
         for owner, fetch in list(self._fetches.items()):
             if now < fetch.deadline:
                 continue
-            self.stats["fetch_timed_out"] += 1
             del self._fetches[owner]  # the request stops waiting
+            if self._deferred.pop(owner, None) is not None:
+                # Never had room: nothing was taken, the request receives.
+                self.stats["fetch_wait_expired"] += 1
+                for h, _ in fetch.plan:
+                    self._unread(h)
+                continue
+            self.stats["fetch_timed_out"] += 1
             if fetch.dispatched:
                 # The workers may still write its blocks: they stay held, and
                 # are indexed like any other when the copies report.
@@ -442,6 +534,12 @@ class HostTierBlockPool(BlockPool):
             self._stale_batches[batch_id] = [
                 b for b in blocks if not (b in seen or seen.add(b))
             ]
+        for ids, _ in self._landed_holds:
+            for block_id in ids:
+                self._held_landed.discard(block_id)
+                super().free(block_id)
+        self._landed_holds = []
+        self._deferred.clear()
         # What was only queued never reached a worker.
         for block_id in self._save_queue:
             self._held_for_save.discard(block_id)
@@ -462,7 +560,11 @@ class HostTierBlockPool(BlockPool):
 
     def retire_top(self) -> BlockRetirement | None:
         top = self.num_blocks - 1
-        if top in self._held_for_save or top in self._held_for_load:
+        if (
+            top in self._held_for_save
+            or top in self._held_for_load
+            or top in self._held_landed
+        ):
             # A copy names it by id; it cannot move until that reports.
             return None
         return super().retire_top()
@@ -478,8 +580,8 @@ class HostTierBlockPool(BlockPool):
         logger.info(
             "[Host Tier] %d/%d blocks | saves: %d done, %d failed, %d skipped "
             "(backlog), %d recycled | fetches: %d (%d blocks, %d landed, %d "
-            "failed, %d timed out, %d no room, %d token mismatch) | %d blocks held "
-            "for copies",
+            "failed, %d timed out, %d waited for room, %d gave up waiting, %d token "
+            "mismatch) | %d waiting, %d blocks held for copies",
             self.tier_blocks,
             self.host_blocks,
             s["saves_done"],
@@ -491,7 +593,9 @@ class HostTierBlockPool(BlockPool):
             s["fetch_blocks_landed"],
             s["fetch_failed"],
             s["fetch_timed_out"],
-            s["fetch_no_room"],
+            s["fetch_waited"],
+            s["fetch_wait_expired"],
             s["fetch_token_mismatch"],
+            len(self._deferred),
             self.pending_blocks,
         )

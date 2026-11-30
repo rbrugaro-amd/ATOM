@@ -3,9 +3,11 @@
 
 """A rank's side of the host-memory tier: the arena and the copies.
 
-One arena row per host slot, per PAGE region: block `b` of every region is
-copied to row `s` on a save and back on a load, so a host slot holds exactly
-the bytes of one scheduler block on this rank. The scheduler's pool
+One arena row per host slot: the bytes of block `b` in every PAGE region, one
+region after another, are copied to row `s` on a save and back on a load, so a
+host slot holds exactly one scheduler block of this rank as one contiguous
+run. The device gathers the regions of a batch into one buffer, that buffer
+crosses in one copy, and host memory only ever moves whole rows. The scheduler's pool
 (`pool.HostTierBlockPool`) decides which block and which slot; nothing here
 knows about hashes or requests.
 
@@ -20,6 +22,7 @@ together never share a block or a slot and need no order among themselves.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import time
@@ -58,21 +61,19 @@ class HostTierWorker:
         self._views = [v.view(v.shape[0], -1) for v in views]
         self._units = [int(v.shape[1]) for v in self._views]
         self._device = self._views[0].device
+        self._on_device = self._device.type == "cuda"
         self.host_blocks = int(host_blocks)
         self.block_bytes = sum(self._units)
         self.rank = rank
         self._staging_blocks = max(1, int(staging_blocks))
-        self._arenas = [
-            torch.empty((self.host_blocks, unit), dtype=torch.uint8)
-            for unit in self._units
-        ]
-        self._pin_staging = pin_staging
+        self._arena = torch.empty((self.host_blocks, self.block_bytes), dtype=torch.uint8)
+        self._pin_staging = pin_staging and self._on_device
         # Debugging aid: a byte sum per saved block, compared with what a load
         # put on the device. A mismatch fails the load's batch.
         self._checksums = (
             torch.zeros(self.host_blocks, dtype=torch.int64) if verify else None
         )
-        # Per copy thread: its staging buffers and its stream.
+        # Per copy thread: its staging buffer and its stream.
         self._local = threading.local()
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, int(workers)), thread_name_prefix="kv-host-tier"
@@ -95,32 +96,36 @@ class HostTierWorker:
             self._staging_blocks,
         )
 
-    def _thread_staging(self) -> list[torch.Tensor]:
+    def _thread_staging(self) -> torch.Tensor:
         staging = getattr(self._local, "staging", None)
         if staging is None:
-            staging = self._local.staging = [
-                self._staging_buffer(unit) for unit in self._units
-            ]
+            staging = torch.empty(
+                (self._staging_blocks, self.block_bytes), dtype=torch.uint8
+            )
+            if self._pin_staging:
+                try:
+                    staging = staging.pin_memory()
+                except RuntimeError:
+                    self._pin_staging = False
+                    logger.warning(
+                        "KV host tier: could not pin its staging buffer; copies "
+                        "go through pageable memory"
+                    )
+            self._local.staging = staging
         return staging
 
-    def _thread_stream(self) -> torch.cuda.Stream:
+    def _thread_stream(self):
+        if not self._on_device:
+            return contextlib.nullcontext()
         stream = getattr(self._local, "stream", None)
         if stream is None:
             stream = self._local.stream = torch.cuda.Stream(device=self._device)
-        return stream
+        return torch.cuda.stream(stream)
 
-    def _staging_buffer(self, unit: int) -> torch.Tensor:
-        buf = torch.empty((self._staging_blocks, unit), dtype=torch.uint8)
-        if self._pin_staging:
-            try:
-                return buf.pin_memory()
-            except RuntimeError:
-                self._pin_staging = False
-                logger.warning(
-                    "KV host tier: could not pin its staging buffer; copies "
-                    "go through pageable memory"
-                )
-        return buf
+    def _sync(self) -> None:
+        stream = getattr(self._local, "stream", None)
+        if stream is not None:
+            stream.synchronize()
 
     # ------------------------------ dispatch ------------------------------- #
     def submit(self, batches: Iterable) -> None:
@@ -169,78 +174,61 @@ class HostTierWorker:
         self._report(ops.batch_id, ok)
         self._log_rates()
 
+    def _block_sums(self, blocks: torch.Tensor) -> torch.Tensor:
+        """Byte sum of each of `blocks` over every region, as the pool holds it."""
+        return sum(
+            view.index_select(0, blocks).sum(dim=1, dtype=torch.int64)
+            for view in self._views
+        ).cpu()
+
     def _copy(self, pairs: Sequence[tuple[int, int]], *, save: bool) -> None:
+        arena, staging = self._arena, self._thread_staging()
         for start in range(0, len(pairs), self._staging_blocks):
             part = pairs[start : start + self._staging_blocks]
             n = len(part)
-            blocks = torch.tensor([b for b, _ in part], dtype=torch.long)
-            slots = torch.tensor([s for _, s in part], dtype=torch.long)
-            if int(slots.max()) >= self.host_blocks or int(slots.min()) < 0:
+            slots = [s for _, s in part]
+            if max(slots) >= self.host_blocks or min(slots) < 0:
                 raise IndexError(f"host slot outside 0..{self.host_blocks - 1}")
-            if self._device.type != "cuda":
-                self._copy_on_host(blocks, slots, save)
-                continue
-            stream = self._thread_stream()
-            staging = self._thread_staging()
-            dev_blocks = blocks.to(self._device)
-            # Device temporaries of the queued copies, kept until the stream
-            # has run them.
-            pending: list[torch.Tensor] = []
+            blocks = torch.tensor([b for b, _ in part], dtype=torch.long).to(
+                self._device
+            )
+            stage = staging[:n]
             if save:
-                with torch.cuda.stream(stream):
-                    for view, stage in zip(self._views, staging):
-                        gathered = view.index_select(0, dev_blocks)
-                        pending.append(gathered)
-                        stage[:n].copy_(gathered, non_blocking=True)
-                stream.synchronize()
-                for arena, stage in zip(self._arenas, staging):
-                    arena.index_copy_(0, slots, stage[:n])
+                with self._thread_stream():
+                    # One buffer of whole blocks: [n, block_bytes].
+                    gathered = torch.cat(
+                        [view.index_select(0, blocks) for view in self._views], dim=1
+                    )
+                    stage.copy_(gathered, non_blocking=True)
+                self._sync()
+                for i, slot in enumerate(slots):
+                    arena[slot].copy_(stage[i])
                 if self._checksums is not None:
-                    self._checksums[slots] = sum(
-                        stage[:n].sum(dim=1, dtype=torch.int64) for stage in staging
+                    self._checksums[torch.tensor(slots)] = stage.sum(
+                        dim=1, dtype=torch.int64
                     )
             else:
-                for arena, stage in zip(self._arenas, staging):
-                    torch.index_select(arena, 0, slots, out=stage[:n])
-                with torch.cuda.stream(stream):
-                    for view, stage in zip(self._views, staging):
-                        uploaded = stage[:n].to(self._device, non_blocking=True)
-                        pending.append(uploaded)
-                        view.index_copy_(0, dev_blocks, uploaded)
-                    if self._checksums is not None:
-                        landed = sum(
-                            view.index_select(0, dev_blocks).sum(
-                                dim=1, dtype=torch.int64
-                            )
-                            for view in self._views
-                        ).cpu()
-                stream.synchronize()
-                if self._checksums is not None:
-                    bad = (landed != self._checksums[slots]).nonzero().flatten()
+                for i, slot in enumerate(slots):
+                    stage[i].copy_(arena[slot])
+                with self._thread_stream():
+                    uploaded = stage.to(self._device, non_blocking=True)
+                    offset = 0
+                    for view, unit in zip(self._views, self._units):
+                        view.index_copy_(0, blocks, uploaded[:, offset : offset + unit])
+                        offset += unit
+                    landed = (
+                        self._block_sums(blocks) if self._checksums is not None else None
+                    )
+                self._sync()
+                if landed is not None:
+                    bad = (landed != self._checksums[torch.tensor(slots)]).nonzero()
                     if bad.numel():
+                        first = int(bad.flatten()[0])
                         raise RuntimeError(
                             f"host tier verify: {bad.numel()} of {n} loaded blocks "
                             f"differ from what was saved (first: block "
-                            f"{int(blocks[bad[0]])} from slot {int(slots[bad[0]])})"
+                            f"{part[first][0]} from slot {part[first][1]})"
                         )
-
-    def _copy_on_host(self, blocks: torch.Tensor, slots: torch.Tensor, save: bool) -> None:
-        """The same copies for a pool that is itself in host memory (tests)."""
-        for view, arena in zip(self._views, self._arenas):
-            if save:
-                arena.index_copy_(0, slots, view.index_select(0, blocks))
-            else:
-                view.index_copy_(0, blocks, arena.index_select(0, slots))
-        if self._checksums is None:
-            return
-        sums = sum(
-            view.index_select(0, blocks).sum(dim=1, dtype=torch.int64)
-            for view in self._views
-        )
-        if save:
-            self._checksums[slots] = sums
-        elif not torch.equal(sums, self._checksums[slots]):
-            raise RuntimeError("host tier verify: a loaded block differs")
 
     def _log_rates(self) -> None:
         now = time.monotonic()

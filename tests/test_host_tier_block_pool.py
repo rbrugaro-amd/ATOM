@@ -28,6 +28,11 @@ class Clock:
 
 
 def make(num_blocks=8, host_blocks=16, **kw) -> HostTierBlockPool:
+    # The older tests look at the bookkeeping of one fetch; the waiting, the
+    # cap and the hold after landing have tests of their own (`TestRoom`).
+    kw.setdefault("landed_hold_s", 0)
+    kw.setdefault("fetch_reserve_blocks", 0)
+    kw.setdefault("max_fetch_blocks", num_blocks)
     return HostTierBlockPool(num_blocks, host_blocks=host_blocks, **kw)
 
 
@@ -218,16 +223,12 @@ class TestFetch:
         for h in (1, 2, 3):
             saved(pool, h)
         evict_all(pool)
-        assert pool.fetch_async("req", [1, 2, 3], lambda i: toks(i + 1)) is True
+        # 8 free, 6 kept back: a prefix of 3 waits, one of 2 goes.
+        assert pool.fetch_async("big", [1, 2, 3], lambda i: toks(i + 1)) is True
+        assert not pool.take_ops() and pool.fetch_pending("big")
+        assert pool.fetch_async("small", [1, 2], lambda i: toks(i + 1)) is True
         (ops,) = pool.take_ops()
-        assert len(ops.loads) == 2  # 8 free, 6 kept back
-        pool.complete_ops(ops.batch_id, True)
-        pool.poll_fetches()
-        full = make(num_blocks=4, min_free_blocks=4)
-        saved(full, 1)
-        evict_all(full)
-        assert full.fetch_async("req", [1], lambda i: toks(1)) is False
-        assert full.stats["fetch_no_room"] == 1
+        assert len(ops.loads) == 2
 
     def test_a_failed_copy_indexes_nothing(self):
         pool = make()
@@ -340,3 +341,97 @@ def test_the_top_block_cannot_retire_under_a_copy():
     assert pool.retire_top() is None
     report(pool)
     assert pool.retire_top() is not None
+
+
+class TestRoom:
+    """A fetch takes blocks only when the whole request would fit."""
+
+    def _tier_of(self, pool, hashes):
+        for h in hashes:
+            saved(pool, h)
+        evict_all(pool)
+
+    def test_a_fetch_without_room_waits_and_holds_nothing(self):
+        pool = make(num_blocks=8, fetch_reserve_blocks=2)
+        self._tier_of(pool, (1, 2, 3))
+        running = [pool.pop() for _ in range(5)]
+        for b in running:
+            pool.allocate(b)
+        # 3 free, the request needs 3 + 2.
+        assert pool.fetch_async("req", [1, 2, 3], lambda i: toks(i + 1)) is True
+        assert pool.fetch_pending("req")
+        assert not pool.take_ops() and pool.num_free == 3
+        assert pool.stats["fetch_waited"] == 1
+
+        pool.free(running.pop())
+        pool.poll_fetches()
+        assert not pool.take_ops()  # 4 free: still short
+        pool.free(running.pop())
+        pool.poll_fetches()
+        (ops,) = pool.take_ops()
+        assert len(ops.loads) == 3 and pool.num_free == 2
+
+    def test_a_fetch_that_never_gets_room_is_given_up(self):
+        clock = Clock()
+        pool = make(num_blocks=4, clock=clock, fetch_wait_s=5, min_free_blocks=4)
+        self._tier_of(pool, (1,))
+        assert pool.fetch_async("req", [1], lambda i: toks(1)) is True
+        clock.now = 6
+        pool.poll_fetches()
+        assert not pool.fetch_pending("req") and not pool.take_ops()
+        assert pool.stats["fetch_wait_expired"] == 1 and balanced(pool)
+        # Its slot is free to be recycled again.
+        assert all(e.readers == 0 for e in pool._tier.values())
+
+    def test_copies_in_hold_at_most_the_cap(self):
+        pool = make(num_blocks=16, host_blocks=16, max_fetch_blocks=3)
+        self._tier_of(pool, (1, 2, 3, 4))
+        pool.fetch_async("a", [1, 2], lambda i: toks(i + 1))
+        pool.fetch_async("b", [3, 4], lambda i: toks(i + 3))
+        (first,) = pool.take_ops()
+        assert len(first.loads) == 2 and pool.fetch_pending("b")
+        pool.complete_ops(first.batch_id, True)
+        pool.poll_fetches()  # lands a, which makes room under the cap for b
+        pool.poll_fetches()
+        (second,) = pool.take_ops()
+        assert len(second.loads) == 2
+
+    def test_one_fetch_larger_than_the_cap_still_runs_alone(self):
+        pool = make(num_blocks=16, host_blocks=16, max_fetch_blocks=2)
+        self._tier_of(pool, (1, 2, 3))
+        pool.fetch_async("a", [1, 2, 3], lambda i: toks(i + 1))
+        (ops,) = pool.take_ops()
+        assert len(ops.loads) == 3
+
+    def test_landed_blocks_stay_held_until_their_request_claims_them(self):
+        clock = Clock()
+        pool = make(num_blocks=8, clock=clock, landed_hold_s=2)
+        self._tier_of(pool, (1, 2))
+        pool.fetch_async("req", [1, 2], lambda i: toks(i + 1))
+        (ops,) = pool.take_ops()
+        pool.complete_ops(ops.batch_id, True)
+        pool.poll_fetches()
+        ids = [pool.lookup(1), pool.lookup(2)]
+        # Indexed, and not on the free list: another request cannot evict them.
+        assert all(pool.is_used(b) for b in ids) and pool.num_free == 6
+        pool.claim_many(ids)  # the request is admitted
+        pool.poll_fetches()
+        assert all(pool.block(b).ref_count == 1 for b in ids)
+        for b in ids:
+            pool.free(b)
+        assert not any(pool.is_used(b) for b in ids) and balanced(pool)
+        assert not pool.take_ops()  # the tier has them already
+
+    def test_landed_blocks_nobody_claims_are_let_go_after_the_hold(self):
+        clock = Clock()
+        pool = make(num_blocks=8, clock=clock, landed_hold_s=2)
+        self._tier_of(pool, (1,))
+        pool.fetch_async("req", [1], lambda i: toks(1))
+        (ops,) = pool.take_ops()
+        pool.complete_ops(ops.batch_id, True)
+        pool.poll_fetches()
+        pool.poll_fetches()
+        assert pool.is_used(pool.lookup(1))
+        clock.now = 3
+        pool.poll_fetches()
+        assert not pool.is_used(pool.lookup(1)) and balanced(pool)
