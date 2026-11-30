@@ -104,6 +104,7 @@ from atom.kv_transfer.disaggregation.types import (
     pair_units,
     produced_no_handoff,
 )
+from atom.kv_transfer.pool.host_tier.pool import HOST_TIER_CHANNEL, HostTierBlockPool
 from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.models.utils import get_pp_indices
 from atom.utils import envs, get_open_port, make_zmq_path, mooncake_hca, zmq_socket_ctx
@@ -394,6 +395,12 @@ def _receive_block_offset(
 
 
 class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
+    # The block pool with a host-memory tier under it, when this consumer runs
+    # one (`make_block_pool`); its copies travel in this connector's metadata
+    # and come back on its completion channel. A class-level default because
+    # tests build schedulers without `__init__`.
+    _host_tier_pool: HostTierBlockPool | None = None
+
     def __init__(self, config: Config) -> None:
         kv_transfer_config = config.kv_transfer_config
         self.is_producer = (
@@ -451,6 +458,40 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
     @property
     def supports_pd_admission(self) -> bool:
         return not self.is_producer
+
+    def make_block_pool(self, config, num_blocks: int, **pool_args):
+        """A consumer's pool keeps retained prefix blocks in host memory too
+        (``ATOM_KV_HOST_TIER_BLOCKS``), so a turn whose prefix was evicted
+        still receives only its suffix."""
+        host_blocks = envs.ATOM_KV_HOST_TIER_BLOCKS
+        if self.is_producer or host_blocks <= 0:
+            return None
+        if not config.enable_prefix_caching:
+            logger.warning(
+                "ATOM_KV_HOST_TIER_BLOCKS is set but prefix caching is off; "
+                "the host tier has nothing to keep"
+            )
+            return None
+        self._host_tier_pool = HostTierBlockPool(
+            num_blocks,
+            host_blocks=host_blocks,
+            min_free_blocks=envs.ATOM_KV_HOST_TIER_MIN_FREE_BLOCKS,
+            fetch_timeout_s=envs.ATOM_KV_HOST_TIER_FETCH_TIMEOUT_S,
+            **pool_args,
+        )
+        logger.info(
+            "Mooncake consumer: paged pool of %d blocks with a host tier of %d "
+            "blocks per rank",
+            num_blocks,
+            host_blocks,
+        )
+        return self._host_tier_pool
+
+    @property
+    def dispatches_idle_work(self) -> bool:
+        """Whether there is worker work to hand out while no batch runs."""
+        pool = self._host_tier_pool
+        return pool is not None and pool.has_pending_ops()
 
     def _receive_prefix(
         self, seq, num_cached_blocks: int, geometry: tuple[int, int] | None
@@ -553,6 +594,8 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         meta.request_id_to_transfer_id = self.request_id_to_transfer_id
         meta.chunked_admissions = self._pending_chunked_admissions
         self._pending_chunked_admissions = {}
+        if self._host_tier_pool is not None:
+            meta.host_tier_ops = self._host_tier_pool.take_ops()
 
         for req_id, (req, block_ids, slot_idx) in self._reqs_need_recv.items():
             assert req.kv_transfer_params is not None
@@ -881,6 +924,12 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             if completion.channel == "pd_source_safe":
                 output.finished_sending.add(completion.operation_id)
                 output.connector_completions.discard(completion)
+            elif completion.channel == HOST_TIER_CHANNEL:
+                if self._host_tier_pool is not None:
+                    self._host_tier_pool.complete_ops(
+                        completion.operation_id, completion.succeeded
+                    )
+                output.connector_completions.discard(completion)
             elif completion.channel == "pd_admission_ready":
                 pending = self._chunked_waiting.get(completion.operation_id)
                 if pending is not None:
@@ -1013,6 +1062,10 @@ class MooncakeConnector(KVConnectorBase):
     # ``__init__`` aborted before the matched-rail block; both must fall back to
     # the single shared ``transfer_engine`` instead of raising AttributeError.
     _rail_pool: RailEnginePool | None = None
+    # This rank's host-memory tier (`_build_host_tier`), and batches that
+    # reached a rank without one: reported failed so nothing waits on them.
+    _host_tier = None
+    _host_tier_refused: tuple[str, ...] = ()
 
     def __init__(self, config: Config) -> None:
         self.tp_rank = get_tp_group().rank_in_group
@@ -1616,6 +1669,8 @@ class MooncakeConnector(KVConnectorBase):
                 block_len=self.block_len,
             )
 
+        self._build_host_tier(tt)
+
         logger.info(
             "Mooncake KV registration complete: role=%s, engine_id=%s, "
             "has_slot_regions=%s, num_blocks=%d, block_regions=%d, slot_regions=%d",
@@ -1647,6 +1702,35 @@ class MooncakeConnector(KVConnectorBase):
         # peer simply never hears back, and every request hangs until the client
         # gives up.
         self._await_listener()
+
+    def _build_host_tier(self, tt) -> None:
+        """This rank's half of the consumer's host-memory tier, if it runs one."""
+        host_blocks = envs.ATOM_KV_HOST_TIER_BLOCKS
+        if self.is_producer or host_blocks <= 0:
+            return
+        views = tt.block_tensor_views
+        if len(views) != len(tt.pages):
+            # A region published by address only cannot be copied from here,
+            # and a block saved without it would come back incomplete.
+            logger.error(
+                "KV host tier disabled: %d of %d PAGE regions have no tensor view",
+                len(tt.pages) - len(views),
+                len(tt.pages),
+            )
+            return
+        from atom.kv_transfer.pool.host_tier.worker import HostTierWorker
+
+        try:
+            self._host_tier = HostTierWorker(
+                views,
+                host_blocks,
+                staging_blocks=envs.ATOM_KV_HOST_TIER_STAGING_BLOCKS,
+                rank=self.tp_rank,
+            )
+        except Exception:
+            # The scheduler's pool is already built; every batch it sends is
+            # reported failed below, which turns the tier off without stalls.
+            logger.exception("KV host tier disabled: could not build the arena")
 
     def _build_kv_staging(self, tt) -> KVTransferRegion | None:
         """One bounded pool for every eligible byte-layout adapter on this P rank."""
@@ -1834,6 +1918,16 @@ class MooncakeConnector(KVConnectorBase):
         """
         if metadata is None:
             return
+
+        host_tier_ops = getattr(metadata, "host_tier_ops", None)
+        if host_tier_ops:
+            if self._host_tier is not None:
+                self._host_tier.submit(host_tier_ops)
+            else:
+                with self._completion_lock:
+                    self._host_tier_refused += tuple(
+                        ops.batch_id for ops in host_tier_ops
+                    )
 
         self.request_id_to_transfer_id = metadata.request_id_to_transfer_id
 
@@ -2259,6 +2353,8 @@ class MooncakeConnector(KVConnectorBase):
         """Stop posting at worker teardown. Queued write requests, including a
         batch the worker already took, are dropped rather than sent while this
         process goes away; none is posted after this returns."""
+        if self._host_tier is not None:
+            self._host_tier.close()
         if self.is_producer:
             return
         with self._write_cv:
@@ -2316,7 +2412,17 @@ class MooncakeConnector(KVConnectorBase):
                     del self._chunked_prefills[transfer_id]
                     self._chunked_local_ids.pop(state.req_id, None)
                     self._kv_cache_ready_events.pop(state.req_id, None)
+        if self._host_tier is not None:
+            for batch_id, ok in self._host_tier.take_completions():
+                source_completions.add(
+                    ConnectorCompletion(HOST_TIER_CHANNEL, batch_id, ok)
+                )
         with self._completion_lock:
+            for batch_id in self._host_tier_refused:
+                source_completions.add(
+                    ConnectorCompletion(HOST_TIER_CHANNEL, batch_id, False)
+                )
+            self._host_tier_refused = ()
             received_handoffs = self._received_handoffs
             self._received_handoffs = {}
             ds = self.done_sending.copy()

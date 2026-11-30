@@ -922,8 +922,11 @@ class EngineCore:
         if not self.kv_transfer_enabled:
             return
         connector = getattr(self.scheduler, "kv_connector", None)
+        tier_work = getattr(connector, "dispatches_idle_work", False)
         if connector is None or not (
-            connector.is_offload or getattr(connector, "is_producer", False)
+            connector.is_offload
+            or getattr(connector, "is_producer", False)
+            or tier_work
         ):
             return
         # `dispatch_new=False` on the shutdown drain: publishing new state
@@ -934,7 +937,9 @@ class EngineCore:
         # already-dispatched transfers finish and report (with
         # `ATOM_STORE_ASYNC_RENEW` that build may dispatch the GET of a load
         # parked on its lease renewal).
-        if dispatch_new:
+        if dispatch_new and (
+            connector.is_offload or getattr(connector, "is_producer", False)
+        ):
             publish_idle_state_work(self.scheduler)
         meta = connector.build_connector_meta()
         if not connector_metadata_has_work(meta):

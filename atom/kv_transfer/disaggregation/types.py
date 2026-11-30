@@ -679,6 +679,7 @@ class ConnectorMetadata:
         "reqs_in_batch",
         "reqs_not_processed",
         "chunked_admissions",
+        "host_tier_ops",
     )
 
     def __init__(self) -> None:
@@ -691,6 +692,9 @@ class ConnectorMetadata:
         # Register P logical requests before allocating source blocks. Workers
         # report D readiness through the existing TP/PP completion channel.
         self.chunked_admissions: dict[ReqId, TransferId] = {}
+        # Copies between the paged pool and its host-memory tier
+        # (`atom.kv_transfer.pool.host_tier`), one `HostTierOps` per batch.
+        self.host_tier_ops: list[Any] = []
 
     def has_work(self) -> bool:
         """Whether the worker has anything to do with this snapshot."""

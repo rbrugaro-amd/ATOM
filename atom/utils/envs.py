@@ -262,6 +262,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFIX_CACHE_PROTECTED_RATIO": lambda: float(
         os.getenv("ATOM_PREFIX_CACHE_PROTECTED_RATIO", "0.5")
     ),
+    # P/D decode side (Mooncake consumer): keep a copy of every retained
+    # prefix block in host memory, this many blocks per rank, and copy a
+    # conversation's evicted prefix back before its next turn is admitted, so
+    # the turn receives only its suffix. 0 (default) disables the tier.
+    "ATOM_KV_HOST_TIER_BLOCKS": lambda: int(
+        os.getenv("ATOM_KV_HOST_TIER_BLOCKS", "0")
+    ),
+    # Blocks a host-tier fetch leaves free for the requests that are running.
+    "ATOM_KV_HOST_TIER_MIN_FREE_BLOCKS": lambda: int(
+        os.getenv("ATOM_KV_HOST_TIER_MIN_FREE_BLOCKS", "512")
+    ),
+    # Seconds a request waits for its prefix from the host tier before it is
+    # admitted without it.
+    "ATOM_KV_HOST_TIER_FETCH_TIMEOUT_S": lambda: float(
+        os.getenv("ATOM_KV_HOST_TIER_FETCH_TIMEOUT_S", "20")
+    ),
+    # Blocks of pinned staging per rank for host-tier copies.
+    "ATOM_KV_HOST_TIER_STAGING_BLOCKS": lambda: int(
+        os.getenv("ATOM_KV_HOST_TIER_STAGING_BLOCKS", "64")
+    ),
     # DeepSeek-V4 bounded replay: when the compressed history hits further than
     # the nearest state checkpoint by more than the window's receptive field,
     # keep the whole hit and recompute only that field (W + (L-1)(W-1) tokens)
