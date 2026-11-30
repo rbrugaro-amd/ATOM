@@ -11,7 +11,7 @@ treat the blocks exactly as retained ones.
 
 from atom.kv_transfer.pool.host_tier.pool import HostTierBlockPool
 from atom.model_engine.block_manager import BlockManager
-from tests.conftest import MockConfig
+from conftest import MockConfig
 
 
 class _Connector:
@@ -146,7 +146,7 @@ def test_a_failed_fetch_leaves_the_request_to_receive_everything(seq_factory):
 
 
 def _stateful_manager(state_runtime=None, **overrides):
-    from tests import test_state_checkpoint as sc
+    import test_state_checkpoint as sc
 
     connector = _Connector(host_blocks=256)
     cfg = sc.ckpt_config(num_kvcache_blocks=40, **overrides)
@@ -197,7 +197,7 @@ def test_a_whole_state_receive_reuses_a_prefix_the_tier_brought_back():
 
 
 def test_page_backed_checkpoint_units_are_never_saved():
-    from tests import test_state_checkpoint as sc
+    import test_state_checkpoint as sc
 
     bm, pool, _ = _stateful_manager(state_runtime=sc.PAGED_COPY_RUNTIME)
     first = sc.stateful_seq(list(range(40)))
