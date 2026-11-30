@@ -54,10 +54,10 @@ def test_a_block_saved_and_loaded_is_byte_identical_in_every_region():
     worker.close()
 
 
-def test_batches_run_in_the_order_they_were_submitted():
+def test_one_thread_runs_batches_in_the_order_they_were_submitted():
     views = pool_views(num_blocks=2, units=(4,))
     first = views[0][0].clone()
-    worker = HostTierWorker(views, host_blocks=1)
+    worker = HostTierWorker(views, host_blocks=1, workers=1)
     # Save block 0, overwrite the slot with block 1, load it into block 0.
     done = run(
         worker,
@@ -67,6 +67,28 @@ def test_batches_run_in_the_order_they_were_submitted():
     )
     assert done == {"a": True, "b": True, "c": True}
     assert torch.equal(views[0][0], views[0][1]) and not torch.equal(views[0][0], first)
+    worker.close()
+
+
+def test_batches_on_several_threads_each_move_their_own_blocks():
+    views = pool_views(num_blocks=64, units=(16, 5))
+    before = [v.clone() for v in views]
+    worker = HostTierWorker(views, host_blocks=32, staging_blocks=3, workers=4)
+    saves = [
+        HostTierOps(f"s{i}", saves=tuple((b, b) for b in range(i * 4, i * 4 + 4)))
+        for i in range(8)
+    ]
+    assert all(run(worker, *saves).values())
+    for v in views:
+        v.zero_()
+    # Slot s back into block 63 - s, eight batches at once.
+    loads = [
+        HostTierOps(f"l{i}", loads=tuple((63 - s, s) for s in range(i * 4, i * 4 + 4)))
+        for i in range(8)
+    ]
+    assert all(run(worker, *loads).values())
+    for v, b in zip(views, before):
+        assert torch.equal(v[32:], b[:32].flip(0))
     worker.close()
 
 

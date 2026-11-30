@@ -769,7 +769,8 @@ rank configuration, deployment requirements, and registration lifetime.
 | **ATOM_KV_HOST_TIER_BLOCKS** | int | 0 | Mooncake P/D decode (`kv_consumer`). Keep a copy of every retained prefix block in host memory, this many blocks per TP rank (a block here is one scheduler block: `block_size` slots on each rank). When a conversation's next turn arrives and its prefix was evicted from the paged pool, the blocks are copied back before the request is admitted, so it still receives only its suffix from the prefill. Host memory used per rank is this times the bytes of one block over all PAGE regions; the arena is committed as slots are first written. 0 disables the tier. Needs prefix caching. |
 | **ATOM_KV_HOST_TIER_MIN_FREE_BLOCKS** | int | 512 | Blocks a host-tier fetch leaves free in the paged pool for the requests that are running; a fetch that would go below it brings back a shorter leading run, or nothing. |
 | **ATOM_KV_HOST_TIER_FETCH_TIMEOUT_S** | float | 20 | How long a request is held back for its prefix to arrive from the host tier. Past it the request is admitted without the prefix and receives those blocks from the prefill. |
-| **ATOM_KV_HOST_TIER_STAGING_BLOCKS** | int | 64 | Pinned staging per rank for host-tier copies, in blocks; copies move in chunks of this many. |
+| **ATOM_KV_HOST_TIER_STAGING_BLOCKS** | int | 64 | Pinned staging per copy thread for host-tier copies, in blocks; copies move in chunks of this many. |
+| **ATOM_KV_HOST_TIER_COPY_THREADS** | int | 2 | Copy threads per rank for the host tier, each with its own staging buffer and device stream. |
 
 ## Mooncake PD MLA landing
 

@@ -278,9 +278,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_KV_HOST_TIER_FETCH_TIMEOUT_S": lambda: float(
         os.getenv("ATOM_KV_HOST_TIER_FETCH_TIMEOUT_S", "20")
     ),
-    # Blocks of pinned staging per rank for host-tier copies.
+    # Blocks of pinned staging per copy thread for host-tier copies.
     "ATOM_KV_HOST_TIER_STAGING_BLOCKS": lambda: int(
         os.getenv("ATOM_KV_HOST_TIER_STAGING_BLOCKS", "64")
+    ),
+    # Copy threads per rank for the host tier.
+    "ATOM_KV_HOST_TIER_COPY_THREADS": lambda: int(
+        os.getenv("ATOM_KV_HOST_TIER_COPY_THREADS", "2")
     ),
     # DeepSeek-V4 bounded replay: when the compressed history hits further than
     # the nearest state checkpoint by more than the window's receptive field,

@@ -9,10 +9,13 @@ the bytes of one scheduler block on this rank. The scheduler's pool
 (`pool.HostTierBlockPool`) decides which block and which slot; nothing here
 knows about hashes or requests.
 
-Copies run on one thread and one device stream of their own. A save reads
-blocks the pool keeps held until this rank reports, and a load writes blocks
-the pool holds for it, so neither can meet a forward or a transfer touching
-the same block.
+Copies run on a few threads, each with a device stream and a staging buffer of
+its own. A save reads blocks the pool keeps held until this rank reports, and
+a load writes blocks the pool holds for it, so neither can meet a forward or a
+transfer touching the same block. Nor can two batches meet each other: the
+pool hands a host slot to a save only when no load is reading it, and reads a
+slot only once the save that filled it has reported, so batches in flight
+together never share a block or a slot and need no order among themselves.
 """
 
 from __future__ import annotations
@@ -46,6 +49,7 @@ class HostTierWorker:
         *,
         staging_blocks: int = 64,
         pin_staging: bool = True,
+        workers: int = 2,
         rank: int = 0,
     ) -> None:
         if not views:
@@ -61,10 +65,11 @@ class HostTierWorker:
             torch.empty((self.host_blocks, unit), dtype=torch.uint8)
             for unit in self._units
         ]
-        self._staging = [self._staging_buffer(unit, pin_staging) for unit in self._units]
-        self._stream: torch.cuda.Stream | None = None
+        self._pin_staging = pin_staging
+        # Per copy thread: its staging buffers and its stream.
+        self._local = threading.local()
         self._executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="kv-host-tier"
+            max_workers=max(1, int(workers)), thread_name_prefix="kv-host-tier"
         )
         self._lock = threading.Lock()
         self._done: list[tuple[str, bool]] = []
@@ -73,22 +78,38 @@ class HostTierWorker:
         self._next_log = 0.0
         logger.info(
             "KV host tier: rank %d holds up to %d blocks of %.2f MiB in host "
-            "memory (%.1f GiB), %d PAGE regions, staging %d blocks%s",
+            "memory (%.1f GiB), %d PAGE regions, %d copy threads staging %d "
+            "blocks each",
             rank,
             self.host_blocks,
             self.block_bytes / (1 << 20),
             self.host_blocks * self.block_bytes / (1 << 30),
             len(self._views),
+            max(1, int(workers)),
             self._staging_blocks,
-            "" if self._staging[0].is_pinned() else " (not pinned)",
         )
 
-    def _staging_buffer(self, unit: int, pin: bool) -> torch.Tensor:
+    def _thread_staging(self) -> list[torch.Tensor]:
+        staging = getattr(self._local, "staging", None)
+        if staging is None:
+            staging = self._local.staging = [
+                self._staging_buffer(unit) for unit in self._units
+            ]
+        return staging
+
+    def _thread_stream(self) -> torch.cuda.Stream:
+        stream = getattr(self._local, "stream", None)
+        if stream is None:
+            stream = self._local.stream = torch.cuda.Stream(device=self._device)
+        return stream
+
+    def _staging_buffer(self, unit: int) -> torch.Tensor:
         buf = torch.empty((self._staging_blocks, unit), dtype=torch.uint8)
-        if pin and self._device.type == "cuda":
+        if self._pin_staging:
             try:
                 return buf.pin_memory()
             except RuntimeError:
+                self._pin_staging = False
                 logger.warning(
                     "KV host tier: could not pin its staging buffer; copies "
                     "go through pageable memory"
@@ -122,16 +143,18 @@ class HostTierWorker:
         ok = True
         try:
             with torch.inference_mode():
-                if ops.saves:
+                for pairs, save, kind in (
+                    (ops.saves, True, "save"),
+                    (ops.loads, False, "load"),
+                ):
+                    if not pairs:
+                        continue
                     t0 = time.perf_counter()
-                    self._copy(ops.saves, save=True)
-                    self._stats["save_blocks"] += len(ops.saves)
-                    self._stats["save_s"] += time.perf_counter() - t0
-                if ops.loads:
-                    t0 = time.perf_counter()
-                    self._copy(ops.loads, save=False)
-                    self._stats["load_blocks"] += len(ops.loads)
-                    self._stats["load_s"] += time.perf_counter() - t0
+                    self._copy(pairs, save=save)
+                    elapsed = time.perf_counter() - t0
+                    with self._lock:
+                        self._stats[f"{kind}_blocks"] += len(pairs)
+                        self._stats[f"{kind}_s"] += elapsed
         except Exception:
             ok = False
             logger.exception(
@@ -151,24 +174,27 @@ class HostTierWorker:
             if self._device.type != "cuda":
                 self._copy_on_host(blocks, slots, save)
                 continue
-            stream = self._stream
-            if stream is None:
-                stream = self._stream = torch.cuda.Stream(device=self._device)
+            stream = self._thread_stream()
+            staging = self._thread_staging()
             dev_blocks = blocks.to(self._device)
             if save:
                 with torch.cuda.stream(stream):
-                    for view, stage in zip(self._views, self._staging):
-                        stage[:n].copy_(view.index_select(0, dev_blocks), non_blocking=True)
+                    for view, stage in zip(self._views, staging):
+                        stage[:n].copy_(
+                            view.index_select(0, dev_blocks), non_blocking=True
+                        )
                 stream.synchronize()
-                for arena, stage in zip(self._arenas, self._staging):
+                for arena, stage in zip(self._arenas, staging):
                     arena.index_copy_(0, slots, stage[:n])
             else:
-                for arena, stage in zip(self._arenas, self._staging):
+                for arena, stage in zip(self._arenas, staging):
                     torch.index_select(arena, 0, slots, out=stage[:n])
                 with torch.cuda.stream(stream):
-                    for view, stage in zip(self._views, self._staging):
+                    for view, stage in zip(self._views, staging):
                         view.index_copy_(
-                            0, dev_blocks, stage[:n].to(self._device, non_blocking=True)
+                            0,
+                            dev_blocks,
+                            stage[:n].to(self._device, non_blocking=True),
                         )
                 stream.synchronize()
 
@@ -182,14 +208,15 @@ class HostTierWorker:
 
     def _log_rates(self) -> None:
         now = time.monotonic()
-        if now < self._next_log:
-            return
-        self._next_log = now + 60.0
-        s = self._stats
+        with self._lock:
+            if now < self._next_log:
+                return
+            self._next_log = now + 60.0
+            s = dict(self._stats)
         gib = self.block_bytes / (1 << 30)
         logger.info(
-            "KV host tier: rank %d saved %d blocks (%.2f GiB/s), loaded %d "
-            "blocks (%.2f GiB/s)",
+            "KV host tier: rank %d saved %d blocks (%.2f GiB/s per thread), "
+            "loaded %d blocks (%.2f GiB/s per thread)",
             self.rank,
             s["save_blocks"],
             s["save_blocks"] * gib / s["save_s"] if s["save_s"] else 0.0,
