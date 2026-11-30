@@ -282,6 +282,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_KV_HOST_TIER_STAGING_BLOCKS": lambda: int(
         os.getenv("ATOM_KV_HOST_TIER_STAGING_BLOCKS", "64")
     ),
+    # Debugging: keep a byte sum per saved block and compare it with what a
+    # load put on the device; a mismatch fails the load.
+    "ATOM_KV_HOST_TIER_VERIFY": lambda: os.getenv("ATOM_KV_HOST_TIER_VERIFY", "0")
+    == "1",
     # Copy threads per rank for the host tier.
     "ATOM_KV_HOST_TIER_COPY_THREADS": lambda: int(
         os.getenv("ATOM_KV_HOST_TIER_COPY_THREADS", "2")

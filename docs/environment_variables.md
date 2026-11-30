@@ -770,6 +770,7 @@ rank configuration, deployment requirements, and registration lifetime.
 | **ATOM_KV_HOST_TIER_MIN_FREE_BLOCKS** | int | 512 | Blocks a host-tier fetch leaves free in the paged pool for the requests that are running; a fetch that would go below it brings back a shorter leading run, or nothing. |
 | **ATOM_KV_HOST_TIER_FETCH_TIMEOUT_S** | float | 20 | How long a request is held back for its prefix to arrive from the host tier. Past it the request is admitted without the prefix and receives those blocks from the prefill. |
 | **ATOM_KV_HOST_TIER_STAGING_BLOCKS** | int | 64 | Pinned staging per copy thread for host-tier copies, in blocks; copies move in chunks of this many. |
+| **ATOM_KV_HOST_TIER_VERIFY** | bool | 0 | Debugging. Keep a byte sum of every block saved to the host tier and compare it with what a load put back on the device; a mismatch fails the load, and the request then receives those blocks from the prefill. |
 | **ATOM_KV_HOST_TIER_COPY_THREADS** | int | 2 | Copy threads per rank for the host tier, each with its own staging buffer and device stream. |
 
 ## Mooncake PD MLA landing

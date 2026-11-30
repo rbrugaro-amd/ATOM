@@ -1726,6 +1726,7 @@ class MooncakeConnector(KVConnectorBase):
                 host_blocks,
                 staging_blocks=envs.ATOM_KV_HOST_TIER_STAGING_BLOCKS,
                 workers=envs.ATOM_KV_HOST_TIER_COPY_THREADS,
+                verify=envs.ATOM_KV_HOST_TIER_VERIFY,
                 rank=self.tp_rank,
             )
         except Exception:

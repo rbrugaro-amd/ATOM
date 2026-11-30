@@ -50,6 +50,7 @@ class HostTierWorker:
         staging_blocks: int = 64,
         pin_staging: bool = True,
         workers: int = 2,
+        verify: bool = False,
         rank: int = 0,
     ) -> None:
         if not views:
@@ -66,6 +67,11 @@ class HostTierWorker:
             for unit in self._units
         ]
         self._pin_staging = pin_staging
+        # Debugging aid: a byte sum per saved block, compared with what a load
+        # put on the device. A mismatch fails the load's batch.
+        self._checksums = (
+            torch.zeros(self.host_blocks, dtype=torch.int64) if verify else None
+        )
         # Per copy thread: its staging buffers and its stream.
         self._local = threading.local()
         self._executor = ThreadPoolExecutor(
@@ -186,6 +192,10 @@ class HostTierWorker:
                 stream.synchronize()
                 for arena, stage in zip(self._arenas, staging):
                     arena.index_copy_(0, slots, stage[:n])
+                if self._checksums is not None:
+                    self._checksums[slots] = sum(
+                        stage[:n].sum(dim=1, dtype=torch.int64) for stage in staging
+                    )
             else:
                 for arena, stage in zip(self._arenas, staging):
                     torch.index_select(arena, 0, slots, out=stage[:n])
@@ -196,7 +206,22 @@ class HostTierWorker:
                             dev_blocks,
                             stage[:n].to(self._device, non_blocking=True),
                         )
+                    if self._checksums is not None:
+                        landed = sum(
+                            view.index_select(0, dev_blocks).sum(
+                                dim=1, dtype=torch.int64
+                            )
+                            for view in self._views
+                        ).cpu()
                 stream.synchronize()
+                if self._checksums is not None:
+                    bad = (landed != self._checksums[slots]).nonzero().flatten()
+                    if bad.numel():
+                        raise RuntimeError(
+                            f"host tier verify: {bad.numel()} of {n} loaded blocks "
+                            f"differ from what was saved (first: block "
+                            f"{int(blocks[bad[0]])} from slot {int(slots[bad[0]])})"
+                        )
 
     def _copy_on_host(self, blocks: torch.Tensor, slots: torch.Tensor, save: bool) -> None:
         """The same copies for a pool that is itself in host memory (tests)."""
@@ -205,6 +230,16 @@ class HostTierWorker:
                 arena.index_copy_(0, slots, view.index_select(0, blocks))
             else:
                 view.index_copy_(0, blocks, arena.index_select(0, slots))
+        if self._checksums is None:
+            return
+        sums = sum(
+            view.index_select(0, blocks).sum(dim=1, dtype=torch.int64)
+            for view in self._views
+        )
+        if save:
+            self._checksums[slots] = sums
+        elif not torch.equal(sums, self._checksums[slots]):
+            raise RuntimeError("host tier verify: a loaded block differs")
 
     def _log_rates(self) -> None:
         now = time.monotonic()
