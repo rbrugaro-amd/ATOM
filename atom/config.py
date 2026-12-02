@@ -2474,6 +2474,18 @@ class Config:
     # default must stay in sync with engine_core_mgr.DP_LB_DEFAULT (config.py
     # cannot import it without a cycle: engine_core_mgr imports Config).
     dp_load_balance: str = "least_requests"
+    # P/D decode consumer under DP attention (engine_core_mgr.py,
+    # dp_routing/policies.py:SessionPolicy): weigh a rank's in-flight context in
+    # its decode load as this many tokens a request -- the deployment's
+    # per-request over per-context-token decode step cost (fit it as
+    # SessionPolicy says). None: requests only.
+    dp_decode_ctx_tokens_per_request: int | None = None
+    # P/D decode consumer with session affinity: a session moves to the rank with
+    # the least decode load when its owner's exceeds that by more than this many
+    # request-equivalents, at most once per dp_session_move_cooldown seconds.
+    # None: sessions stay on their owner.
+    dp_session_move_margin: float | None = None
+    dp_session_move_cooldown: float = 60.0
     # MoE expert-parallel layout policy. When True, MoE EP computes ranks in the
     # flattened DP x TP device space (and shared-expert fusion is disabled,
     # because the fused shared expert assumes the per-DP MoE layout). The vLLM
