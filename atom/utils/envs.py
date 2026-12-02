@@ -649,6 +649,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MEGA_MOE_QUANT": lambda: os.getenv("ATOM_MEGA_MOE_QUANT", "auto")
     .strip()
     .lower(),
+    # Cross-node wire of MegaMoEInternode's node partials (`--moe-backend mega`
+    # with an EP group across nodes): fp8 (1x32 E8M0) or none (bf16).
+    "ATOM_MEGA_INTERNODE_COMM_QUANT": lambda: os.getenv(
+        "ATOM_MEGA_INTERNODE_COMM_QUANT", "fp8"
+    ).lower(),
     "ATOM_MLA_PAGE_SIZE": lambda: int(os.getenv("ATOM_MLA_PAGE_SIZE", "1")),
     # Match SGLang's gfx950 prefill fast path, with or without a cached prefix:
     # cast Q/K/V to FP8 and use AITER's head-dim-256 per-tensor FMHA kernel.
