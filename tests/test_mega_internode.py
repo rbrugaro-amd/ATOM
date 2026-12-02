@@ -331,22 +331,29 @@ def test_mega_selects_the_internode_method_when_ep_spans_nodes(monkeypatch):
     assert internode.shared_stream_allowed(None, None, model_dim=1, inter_dim=1) is False
 
 
-def test_route_recorder_starts_on_the_trigger_and_writes_once(tmp_path, monkeypatch):
+def test_route_recorder_snapshots_armed_steps(tmp_path, monkeypatch):
     monkeypatch.setenv("ATOM_MEGA_INTERNODE_ROUTE_DUMP", str(tmp_path))
-    monkeypatch.setenv("ATOM_MEGA_INTERNODE_ROUTE_DUMP_CALLS", "3")
+    monkeypatch.setenv("ATOM_MEGA_INTERNODE_ROUTE_DUMP_STEPS", "2")
     monkeypatch.setattr(mi, "_RECORDERS", {})
     rec = mi.route_recorder(3)
     assert rec is mi.route_recorder(3)
     rec._check_every = 2
-    ids, wts = torch.ones(4, 16, dtype=torch.int64), torch.rand(4, 16)
-    for layer in range(4):  # not armed: counted, not kept
-        rec.record(layer, ids, wts)
+
+    def step(value, rows=4):
+        for layer in (1, 2):
+            ids = torch.full((rows, 16), value + layer, dtype=torch.int64)
+            rec.stage(layer, ids, torch.rand(rows, 16))
+        mi.end_routing_step()
+
+    step(0)
+    step(10)  # steps 0, 1: not armed
     (tmp_path / "START").touch()
-    for layer in range(4, 10):
-        rec.record(layer, ids, wts)
+    step(20)  # step 2: armed (2 % 2 == 0)
+    step(30, rows=3)
+    step(40)  # beyond the limit: already written
     rows = torch.load(tmp_path / "route_rank3.pt")
-    # Armed at the first checkpoint after START (call 4), three calls kept.
-    assert [(r[0], r[1]) for r in rows] == [(4, 4), (5, 5), (6, 6)]
+    assert [(r[0], r[1]) for r in rows] == [(2, 1), (2, 2), (3, 1), (3, 2)]
+    assert rows[0][2][0, 0].item() == 21 and rows[2][2].shape == (3, 16)
     assert rows[0][2].dtype == torch.int32 and rows[0][3].dtype == torch.float16
 
 
