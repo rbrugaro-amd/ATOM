@@ -394,6 +394,18 @@ def close_internode_ops() -> None:
         raise error
 
 
+def _layer_index(layer) -> int | None:
+    """The MoE layer's model layer number: its ``layer_id`` when set, else the
+    first integer in its prefix (``model.layers.<n>.<...>.experts``)."""
+    layer_id = getattr(layer, "layer_id", None)
+    if layer_id is not None:
+        return int(layer_id)
+    import re
+
+    match = re.search(r"\.(\d+)\.", str(getattr(layer, "prefix", "")))
+    return int(match.group(1)) if match else None
+
+
 class MegaInternodeFusedExperts:
     """``MegaMoEInternode`` as the whole-pipeline ``fused_experts`` backend.
 
@@ -440,9 +452,7 @@ class MegaInternodeFusedExperts:
                 f"for top-{self._op.topk}"
             )
         if self._recorder is not None:
-            self._recorder.stage(
-                getattr(layer, "layer_id", None), topk_ids, topk_weights
-            )
+            self._recorder.stage(_layer_index(layer), topk_ids, topk_weights)
         # The layer's own parameters, in the operator's layout since loading.
         self._op.bind_weights(
             w1 if w1 is not None else layer.w13_weight,

@@ -361,3 +361,10 @@ def test_no_recorder_without_the_env(monkeypatch):
     monkeypatch.delenv("ATOM_MEGA_INTERNODE_ROUTE_DUMP", raising=False)
     monkeypatch.setattr(mi, "_RECORDERS", {})
     assert mi.route_recorder(0) is None
+
+
+def test_route_layer_index_falls_back_to_the_prefix():
+    assert mi._layer_index(SimpleNamespace(layer_id=7, prefix="x")) == 7
+    layer = SimpleNamespace(layer_id=None, prefix="model.layers.45.block_sparse_moe.experts")
+    assert mi._layer_index(layer) == 45
+    assert mi._layer_index(SimpleNamespace(prefix="experts")) is None
