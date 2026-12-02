@@ -402,9 +402,12 @@ class MegaInternodeFusedExperts:
     ``nn.Module`` (it holds the layer, which would otherwise become a
     submodule cycle)."""
 
-    def __init__(self, layer: torch.nn.Module, op: Any) -> None:
+    def __init__(
+        self, layer: torch.nn.Module, op: Any, recorder: "RouteRecorder | None" = None
+    ) -> None:
         self._layer = layer
         self._op = op
+        self._recorder = recorder
 
     @property
     def op(self) -> Any:
@@ -436,6 +439,10 @@ class MegaInternodeFusedExperts:
                 f"routing gives top-{topk_ids.shape[1]}, the operator was built "
                 f"for top-{self._op.topk}"
             )
+        if self._recorder is not None:
+            self._recorder.record(
+                getattr(layer, "layer_id", None), topk_ids, topk_weights
+            )
         # The layer's own parameters, in the operator's layout since loading.
         self._op.bind_weights(
             w1 if w1 is not None else layer.w13_weight,
@@ -452,3 +459,81 @@ class MegaInternodeFusedExperts:
             )
         # The operator's output buffer is shared by every layer it serves.
         return out.clone()
+
+
+class RouteRecorder:
+    """Records routed MegaMoEInternode forwards of this rank for skew analysis
+    and replay in aiter's operator test (``ATOM_MEGA_INTERNODE_ROUTE_DUMP``: a
+    directory). Every forward is counted; recording starts once the file
+    ``<dir>/START`` exists (checked every ``check_every`` forwards, so a
+    serving run can be armed after its prefills) and stops after ``limit``
+    forwards, then writes ``<dir>/route_rank<rank>.pt``: a list of
+    ``(forward_index, layer_id, topk_ids int32 [rows, k], topk_weights
+    float16 [rows, k])``. The forward index is the same collective call on
+    every rank, which aligns the ranks' files. Graph replays run no Python:
+    capture with ``--enforce-eager``; forwards under graph capture are
+    neither counted nor recorded."""
+
+    def __init__(self, directory: str, rank: int, limit: int, check_every: int = 92):
+        self._dir = directory
+        self._rank = int(rank)
+        self._limit = int(limit)
+        self._check_every = max(int(check_every), 1)
+        self._calls = 0
+        self._active = False
+        self._rows: list = []
+        self._written = False
+
+    def record(self, layer_id, topk_ids: torch.Tensor, topk_weights: torch.Tensor):
+        if self._written or (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        index = self._calls
+        self._calls += 1
+        if not self._active:
+            if index % self._check_every:
+                return
+            import os
+
+            self._active = os.path.exists(os.path.join(self._dir, "START"))
+            if not self._active:
+                return
+        self._rows.append(
+            (
+                index,
+                -1 if layer_id is None else int(layer_id),
+                topk_ids.detach().to("cpu", torch.int32),
+                topk_weights.detach().to("cpu", torch.float16),
+            )
+        )
+        if len(self._rows) >= self._limit:
+            self.flush()
+
+    def flush(self) -> None:
+        if self._written or not self._rows:
+            return
+        import os
+
+        os.makedirs(self._dir, exist_ok=True)
+        torch.save(self._rows, os.path.join(self._dir, f"route_rank{self._rank}.pt"))
+        self._written = True
+        logger.info(
+            "[MEGA-INTERNODE] wrote %d routed forwards to %s", len(self._rows), self._dir
+        )
+
+
+_RECORDERS: dict[int, RouteRecorder] = {}
+
+
+def route_recorder(rank: int) -> RouteRecorder | None:
+    """The rank's one recorder, shared by every layer, when
+    ``ATOM_MEGA_INTERNODE_ROUTE_DUMP`` names a directory, else None."""
+    directory = envs.ATOM_MEGA_INTERNODE_ROUTE_DUMP
+    if not directory:
+        return None
+    if rank not in _RECORDERS:
+        _RECORDERS[rank] = RouteRecorder(
+            directory, rank, envs.ATOM_MEGA_INTERNODE_ROUTE_DUMP_CALLS
+        )
+    return _RECORDERS[rank]

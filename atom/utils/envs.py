@@ -547,6 +547,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MEGA_INTERNODE_COMM_QUANT": lambda: os.getenv(
         "ATOM_MEGA_INTERNODE_COMM_QUANT", "fp8"
     ).lower(),
+    # Debug: directory to write this rank's first routed MegaMoEInternode
+    # forwards to (eager only), and how many forwards (layers x steps).
+    "ATOM_MEGA_INTERNODE_ROUTE_DUMP": lambda: os.getenv(
+        "ATOM_MEGA_INTERNODE_ROUTE_DUMP", ""
+    ),
+    "ATOM_MEGA_INTERNODE_ROUTE_DUMP_CALLS": lambda: _int_env(
+        "ATOM_MEGA_INTERNODE_ROUTE_DUMP_CALLS", 92 * 64
+    ),
     "ATOM_MLA_PAGE_SIZE": lambda: int(os.getenv("ATOM_MLA_PAGE_SIZE", "1")),
     # Match SGLang's gfx950 prefill fast path, with or without a cached prefix:
     # cast Q/K/V to FP8 and use AITER's head-dim-256 per-tensor FMHA kernel.

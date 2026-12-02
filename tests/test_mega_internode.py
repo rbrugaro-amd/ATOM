@@ -329,3 +329,28 @@ def test_mega_selects_the_internode_method_when_ep_spans_nodes(monkeypatch):
     # Still a Mega method for the backend checks; never next to a shared stream.
     assert issubclass(internode, moe_mod.MegaMxfp4MoEMethod)
     assert internode.shared_stream_allowed(None, None, model_dim=1, inter_dim=1) is False
+
+
+def test_route_recorder_starts_on_the_trigger_and_writes_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("ATOM_MEGA_INTERNODE_ROUTE_DUMP", str(tmp_path))
+    monkeypatch.setenv("ATOM_MEGA_INTERNODE_ROUTE_DUMP_CALLS", "3")
+    monkeypatch.setattr(mi, "_RECORDERS", {})
+    rec = mi.route_recorder(3)
+    assert rec is mi.route_recorder(3)
+    rec._check_every = 2
+    ids, wts = torch.ones(4, 16, dtype=torch.int64), torch.rand(4, 16)
+    for layer in range(4):  # not armed: counted, not kept
+        rec.record(layer, ids, wts)
+    (tmp_path / "START").touch()
+    for layer in range(4, 10):
+        rec.record(layer, ids, wts)
+    rows = torch.load(tmp_path / "route_rank3.pt")
+    # Armed at the first checkpoint after START (call 4), three calls kept.
+    assert [(r[0], r[1]) for r in rows] == [(4, 4), (5, 5), (6, 6)]
+    assert rows[0][2].dtype == torch.int32 and rows[0][3].dtype == torch.float16
+
+
+def test_no_recorder_without_the_env(monkeypatch):
+    monkeypatch.delenv("ATOM_MEGA_INTERNODE_ROUTE_DUMP", raising=False)
+    monkeypatch.setattr(mi, "_RECORDERS", {})
+    assert mi.route_recorder(0) is None

@@ -2933,6 +2933,7 @@ class MegaInternodeMxfp4MoEMethod(MegaMxfp4MoEMethod):
             activation_name,
             get_or_build_internode_op,
             internode_capacity,
+            route_recorder,
             situ_betas,
         )
         from atom.utils.tbo.ubatching import tbo_enabled
@@ -2967,7 +2968,9 @@ class MegaInternodeMxfp4MoEMethod(MegaMxfp4MoEMethod):
             w2_scale=layer.w2_weight_scale,
             quant=self.mega_quant,
         )
-        self.fused_experts = MegaInternodeFusedExperts(layer, op)
+        self.fused_experts = MegaInternodeFusedExperts(
+            layer, op, route_recorder(ep.rank_in_group)
+        )
         # The operator quantizes the bf16 rows itself.
         self.routed_rows_wire = None
 
