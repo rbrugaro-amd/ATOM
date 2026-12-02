@@ -3493,6 +3493,24 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
 
         var["kv_indptr"].np[1 : scheduled_bs + 1] = kv_indptr
         var["kv_indptr"].np[scheduled_bs + 1 : running_bs + 1] = sum_blocks
+        # A DP-padded verify row (an idle rank's whole step, or the rows past
+        # `scheduled_bs`) is planned as `max_seqlen_q` causal queries: with no
+        # key its causal tail is negative and the persistent asm kernel faults,
+        # as the capture's one-key layout did. Give it q keys on block 0 (its
+        # zeroed block table row); slot_mapping stays PAD_SLOT_ID, so nothing
+        # is written.
+        pad_q_keys = (
+            running_bs > scheduled_bs
+            and not varlen
+            and self._verify_capture_needs_q_keys(max_seqlen_q)
+        )
+        if pad_q_keys:
+            var["kv_indptr"].np[scheduled_bs + 1 : running_bs + 1] = (
+                sum_blocks
+                + np.arange(1, running_bs - scheduled_bs + 1, dtype=np.int32)
+                * max_seqlen_q
+            )
+            var["context_lens"].np[scheduled_bs:running_bs] = max_seqlen_q
         # [opus-mla patch] OPUS_MLA_PLAN_ASYNC: start this step's opus plan on the planner thread now
         # (uniform steps only: a varlen verify step plans synchronously in update_plan, in finish_decode).
         if not varlen:
@@ -3525,7 +3543,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             var["kv_last_page_lens"].np[:scheduled_bs] = (
                 batch.last_block_num_tokens if self.block_size != 1 else 1
             )
-        var["kv_last_page_lens"].np[scheduled_bs:running_bs] = 0
+        var["kv_last_page_lens"].np[scheduled_bs:running_bs] = 1 if pad_q_keys else 0
         vars_used = [
             ("kv_indptr", running_bs + 1),
             ("slot_mapping", running_tokens),
@@ -3564,6 +3582,9 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
 
         max_model_len = self.model_runner.config.max_model_len
         max_seqlen_k = int(context_lens.max(initial=0))
+        if pad_q_keys:
+            # The index generator walks pad rows' q keys too.
+            max_seqlen_k = max(max_seqlen_k, max_seqlen_q)
 
         ctx = {el: var[el].gpu[:num] for el, num in vars_used}
         counts = dict(vars_used, positions=running_tokens)
@@ -3846,8 +3867,10 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         return counts
 
     def _verify_capture_needs_q_keys(self, max_seqlen_q: int) -> bool:
-        """Whether a captured verify gets `max_seqlen_q` keys a request instead
-        of one: a dense, non-DCP verify on one-token pages (`_capture_layout_counts`)."""
+        """Whether a verify's warmup and pad rows get `max_seqlen_q` keys
+        instead of one or none: a dense, non-DCP verify on one-token pages,
+        planned as uniform `max_seqlen_q`-query causal rows
+        (`_capture_layout_counts`, `stage_decode`)."""
         return (
             max_seqlen_q > 1
             and self.dcp_world_size == 1
