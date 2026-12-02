@@ -2871,9 +2871,127 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         return views
 
 
-def _mxfp4_moe_method_cls() -> type[Mxfp4MoEMethod]:
+class MegaInternodeMxfp4MoEMethod(MegaMxfp4MoEMethod):
+    """MXFP4 MoE on aiter's ``MegaMoEInternode``: ``--moe-backend mega`` with
+    an expert-parallel group that spans nodes on gfx95x (see
+    ``flydsl_mega_internode``). The layer's own expert parameters are laid
+    out as the operator reads them; one operator serves every layer."""
+
+    mega_quant = "a4w4"
+
+    @classmethod
+    def shared_stream_allowed(
+        cls, moe: FusedMoEConfig, layer: torch.nn.Module, *, model_dim, inter_dim
+    ) -> bool:
+        # One persistent kernel with every CTA resident, waiting on its peers:
+        # a shared-expert kernel holding CUs next to it would stall the group.
+        return False
+
+    def create_weights(self, layer: torch.nn.Module, *args, **kwargs):
+        # No MegaMoEV2 protocol slots: the internode operator keeps none.
+        Mxfp4MoEMethod.create_weights(self, layer, *args, **kwargs)
+
+    def _process_weight_layout_after_loading(self, layer) -> None:
+        from atom.model_ops.fused_moe.flydsl_mega_internode import (
+            activation_name,
+            build_internode_weights,
+            check_internode_layout,
+        )
+
+        pc = self.moe.moe_parallel_config
+        if not pc.use_all2all_kernels:
+            # Otherwise the DP gather would hand the operator every rank's rows.
+            raise ValueError(
+                "MegaMoEInternode takes each rank's own rows: it needs the "
+                "all2all MoE path (mori importable, --all2all-backend not "
+                "'none', ATOM_DISABLE_MORI_EP unset)"
+            )
+        check_internode_layout(
+            ep_size=pc.ep_size,
+            local_ep_size=pc.local_ep_size,
+            num_experts=layer.global_num_experts,
+            topk=layer.top_k,
+            num_fused_shared_experts=layer.num_fused_shared_experts,
+            gate_up_interleave=self.is_guinterleave,
+            hidden_pad=self.hidden_pad or 0,
+            intermediate_pad=self.intermediate_pad or 0,
+            has_bias=layer.w13_bias is not None or layer.w2_bias is not None,
+            activation_name=activation_name(layer.activation),
+        )
+        build_internode_weights(layer)
+        logger.info("Prepared MegaMoEInternode weights for fused MoE layer")
+
+    def routed_expert_copies(self, layer: torch.nn.Module) -> dict[str, torch.Tensor]:
+        # The operator reads the layer's parameters themselves.
+        return {}
+
+    def init_prepare_finalize(self, layer: torch.nn.Module):
+        from aiter.dist.parallel_state import get_ep_group
+
+        from atom.model_ops.fused_moe.flydsl_mega_internode import (
+            MegaInternodeFusedExperts,
+            activation_name,
+            get_or_build_internode_op,
+            internode_capacity,
+            situ_betas,
+        )
+        from atom.utils.tbo.ubatching import tbo_enabled
+
+        if tbo_enabled():
+            raise NotImplementedError(
+                "MegaMoEInternode runs one forward at a time per operator; "
+                "two-batch overlap is not supported with it"
+            )
+        self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+        ep = get_ep_group()
+        act = activation_name(layer.activation)
+        beta, linear_beta = situ_betas(
+            act,
+            getattr(layer, "activation_situ_beta", None),
+            getattr(layer, "activation_situ_linear_beta", None),
+        )
+        op = get_or_build_internode_op(
+            rank=ep.rank_in_group,
+            world_size=ep.world_size,
+            model_dim=self.hidden_size,
+            inter_dim=self.intermediate_size,
+            experts=layer.global_num_experts,
+            topk=layer.top_k,
+            mtpr=internode_capacity(self.moe.max_num_tokens),
+            act=act,
+            situ_beta=beta,
+            situ_linear_beta=linear_beta,
+            w1=layer.w13_weight,
+            w1_scale=layer.w13_weight_scale,
+            w2=layer.w2_weight,
+            w2_scale=layer.w2_weight_scale,
+            quant=self.mega_quant,
+        )
+        self.fused_experts = MegaInternodeFusedExperts(layer, op)
+        # The operator quantizes the bf16 rows itself.
+        self.routed_rows_wire = None
+
+    def get_eplb_weight_views(self, layer: torch.nn.Module) -> list[torch.Tensor]:
+        raise NotImplementedError("EPLB is not wired for MegaMoEInternode")
+
+
+def _mega_spans_nodes(moe: FusedMoEConfig | None) -> bool:
+    """Whether ``moe``'s expert-parallel group crosses nodes on gfx95x, where
+    ``--moe-backend mega`` builds ``MegaMoEInternode`` instead of the
+    xGMI-only ``MegaMoEV2``."""
+    from atom.model_ops.fused_moe.flydsl_mega_internode import spans_nodes
+
+    pc = getattr(moe, "moe_parallel_config", None)
+    if pc is None or not pc.use_ep:
+        return False
+    return get_gfx().startswith("gfx95") and spans_nodes(pc.ep_size, pc.local_ep_size)
+
+
+def _mxfp4_moe_method_cls(moe: FusedMoEConfig | None = None) -> type[Mxfp4MoEMethod]:
     # Under SP, `mega` runs SP MegaMoE over the native weights instead.
     if get_current_atom_config().moe_backend == "mega" and not sp_is_enabled():
+        if _mega_spans_nodes(moe):
+            return MegaInternodeMxfp4MoEMethod
         return MegaMxfp4MoEMethod
     return Mxfp4MoEMethod
 
@@ -2881,7 +2999,7 @@ def _mxfp4_moe_method_cls() -> type[Mxfp4MoEMethod]:
 def _make_mxfp4_moe_method(
     quant_config: LayerQuantConfig, moe: FusedMoEConfig
 ) -> Mxfp4MoEMethod:
-    return _mxfp4_moe_method_cls()(quant_config, moe)
+    return _mxfp4_moe_method_cls(moe)(quant_config, moe)
 
 
 # Refer to CompressedTensorsW8A8Fp8MoEMethod in vllm
@@ -4217,8 +4335,9 @@ class FusedMoE(torch.nn.Module):
         A model asks after it set the experts' ``swiglu_limit``, which decides
         whether MegaMoE fuses them. Experts that quantize online into the Mega
         method answer by it, not by the source method they hold until then."""
-        if self._online_quant_method_cls() is MegaMxfp4MoEMethod:
-            return MegaMxfp4MoEMethod.shared_stream_allowed(
+        online_cls = self._online_quant_method_cls()
+        if isinstance(online_cls, type) and issubclass(online_cls, MegaMxfp4MoEMethod):
+            return online_cls.shared_stream_allowed(
                 self.moe_config,
                 self,
                 model_dim=self.hidden_size,
@@ -4238,7 +4357,7 @@ class FusedMoE(torch.nn.Module):
             self.layer_quant_config.quant_type, self.params_dtype, online_quant_config
         ):
             return None
-        return _mxfp4_moe_method_cls()
+        return _mxfp4_moe_method_cls(self.moe_config)
 
     @property
     def shared_expert_weight(self) -> float:
