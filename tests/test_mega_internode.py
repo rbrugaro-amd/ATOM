@@ -336,3 +336,44 @@ def test_mega_selects_the_internode_method_when_ep_spans_nodes(monkeypatch):
     assert (
         internode.shared_stream_allowed(None, None, model_dim=1, inter_dim=1) is False
     )
+
+
+def test_route_recorder_snapshots_armed_steps(tmp_path, monkeypatch):
+    monkeypatch.setenv("ATOM_MEGA_INTERNODE_ROUTE_DUMP", str(tmp_path))
+    monkeypatch.setenv("ATOM_MEGA_INTERNODE_ROUTE_DUMP_STEPS", "2")
+    monkeypatch.setattr(mi, "_RECORDERS", {})
+    rec = mi.route_recorder(3)
+    assert rec is mi.route_recorder(3)
+    rec._check_every = 2
+
+    def step(value, rows=4):
+        for layer in (1, 2):
+            ids = torch.full((rows, 16), value + layer, dtype=torch.int64)
+            rec.stage(layer, ids, torch.rand(rows, 16))
+        mi.end_routing_step()
+
+    step(0)
+    step(10)  # steps 0, 1: not armed
+    (tmp_path / "START").touch()
+    step(20)  # step 2: armed (2 % 2 == 0)
+    step(30, rows=3)
+    step(40)  # beyond the limit: already written
+    rows = torch.load(tmp_path / "route_rank3.pt")
+    assert [(r[0], r[1]) for r in rows] == [(2, 1), (2, 2), (3, 1), (3, 2)]
+    assert rows[0][2][0, 0].item() == 21 and rows[2][2].shape == (3, 16)
+    assert rows[0][2].dtype == torch.int32 and rows[0][3].dtype == torch.float16
+
+
+def test_no_recorder_without_the_env(monkeypatch):
+    monkeypatch.delenv("ATOM_MEGA_INTERNODE_ROUTE_DUMP", raising=False)
+    monkeypatch.setattr(mi, "_RECORDERS", {})
+    assert mi.route_recorder(0) is None
+
+
+def test_route_layer_index_falls_back_to_the_prefix():
+    assert mi._layer_index(SimpleNamespace(layer_id=7, prefix="x")) == 7
+    layer = SimpleNamespace(
+        layer_id=None, prefix="model.layers.45.block_sparse_moe.experts"
+    )
+    assert mi._layer_index(layer) == 45
+    assert mi._layer_index(SimpleNamespace(prefix="experts")) is None

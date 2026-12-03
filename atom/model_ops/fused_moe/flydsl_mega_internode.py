@@ -395,6 +395,18 @@ def close_internode_ops() -> None:
         raise error
 
 
+def _layer_index(layer) -> int | None:
+    """The MoE layer's model layer number: its ``layer_id`` when set, else the
+    first integer in its prefix (``model.layers.<n>.<...>.experts``)."""
+    layer_id = getattr(layer, "layer_id", None)
+    if layer_id is not None:
+        return int(layer_id)
+    import re
+
+    match = re.search(r"\.(\d+)\.", str(getattr(layer, "prefix", "")))
+    return int(match.group(1)) if match else None
+
+
 class MegaInternodeFusedExperts:
     """``MegaMoEInternode`` as the whole-pipeline ``fused_experts`` backend.
 
@@ -403,9 +415,12 @@ class MegaInternodeFusedExperts:
     ``nn.Module`` (it holds the layer, which would otherwise become a
     submodule cycle)."""
 
-    def __init__(self, layer: torch.nn.Module, op: Any) -> None:
+    def __init__(
+        self, layer: torch.nn.Module, op: Any, recorder: RouteRecorder | None = None
+    ) -> None:
         self._layer = layer
         self._op = op
+        self._recorder = recorder
 
     @property
     def op(self) -> Any:
@@ -437,6 +452,8 @@ class MegaInternodeFusedExperts:
                 f"routing gives top-{topk_ids.shape[1]}, the operator was built "
                 f"for top-{self._op.topk}"
             )
+        if self._recorder is not None:
+            self._recorder.stage(_layer_index(layer), topk_ids, topk_weights)
         # The layer's own parameters, in the operator's layout since loading.
         self._op.bind_weights(
             w1 if w1 is not None else layer.w13_weight,
@@ -453,3 +470,127 @@ class MegaInternodeFusedExperts:
             )
         # The operator's output buffer is shared by every layer it serves.
         return out.clone()
+
+
+class RouteRecorder:
+    """Records the routing MegaMoEInternode receives on this rank, for skew
+    analysis and replay in aiter's operator test
+    (``ATOM_MEGA_INTERNODE_ROUTE_DUMP``: a directory). Debug only.
+
+    Graph-safe: every forward copies its top-k ids and weights into a
+    per-layer device buffer (``stage``; captured into CUDA graphs like any
+    other copy), and the model runner calls ``end_step`` after each forward.
+    Steps are counted on every rank alike (DP lockstep); recording starts at
+    the first step after ``<dir>/START`` appears (checked every
+    ``check_every`` steps) and keeps ``limit`` steps, each a snapshot of all
+    layers taken in stream order after the step, then writes
+    ``<dir>/route_rank<rank>.pt``: a list of ``(step, layer_id, topk_ids int32
+    [rows, k], topk_weights float16 [rows, k])``. Equal step numbers on two
+    ranks are the same collective step."""
+
+    def __init__(
+        self,
+        directory: str,
+        rank: int,
+        limit: int,
+        check_every: int = 16,
+        capacity: int = 256,
+        topk: int = 16,
+    ):
+        self._dir = directory
+        self._rank = int(rank)
+        self._limit = int(limit)
+        self._check_every = max(int(check_every), 1)
+        self._capacity = int(capacity)
+        self._topk = int(topk)
+        self._ids: dict[int, torch.Tensor] = {}
+        self._wts: dict[int, torch.Tensor] = {}
+        self._rows: dict[int, torch.Tensor] = {}
+        self._steps = 0
+        self._active = False
+        self._kept = 0
+        self._out: list = []
+        self._written = False
+
+    def stage(self, layer_id, topk_ids: torch.Tensor, topk_weights: torch.Tensor):
+        """Copy this forward's routing into the layer's device buffer."""
+        if self._written:
+            return
+        layer = -1 if layer_id is None else int(layer_id)
+        if layer not in self._ids:
+            if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                return  # buffers are allocated by the eager warm-up first
+            dev = topk_ids.device
+            self._ids[layer] = torch.full(
+                (self._capacity, self._topk), -1, dtype=torch.int32, device=dev
+            )
+            self._wts[layer] = torch.zeros(
+                (self._capacity, self._topk), dtype=torch.float16, device=dev
+            )
+            self._rows[layer] = torch.zeros(1, dtype=torch.int32, device=dev)
+        rows = min(int(topk_ids.shape[0]), self._capacity)
+        self._ids[layer][:rows].copy_(topk_ids[:rows])
+        self._wts[layer][:rows].copy_(topk_weights[:rows])
+        self._rows[layer].fill_(rows)
+
+    def end_step(self) -> None:
+        """After a forward: count the step; snapshot it when armed."""
+        if self._written:
+            return
+        step = self._steps
+        self._steps += 1
+        if not self._active:
+            if step % self._check_every:
+                return
+            import os
+
+            self._active = os.path.exists(os.path.join(self._dir, "START"))
+            if not self._active:
+                return
+        for layer in sorted(self._ids):
+            rows = int(self._rows[layer].item())
+            self._out.append(
+                (
+                    step,
+                    layer,
+                    self._ids[layer][:rows].to("cpu", copy=True),
+                    self._wts[layer][:rows].to("cpu", copy=True),
+                )
+            )
+        self._kept += 1
+        if self._kept >= self._limit:
+            self.flush()
+
+    def flush(self) -> None:
+        if self._written or not self._out:
+            return
+        import os
+
+        os.makedirs(self._dir, exist_ok=True)
+        torch.save(self._out, os.path.join(self._dir, f"route_rank{self._rank}.pt"))
+        self._written = True
+        logger.info(
+            "[MEGA-INTERNODE] wrote %d steps of routing to %s", self._kept, self._dir
+        )
+
+
+_RECORDERS: dict[int, RouteRecorder] = {}
+
+
+def route_recorder(rank: int) -> RouteRecorder | None:
+    """The rank's one recorder, shared by every layer, when
+    ``ATOM_MEGA_INTERNODE_ROUTE_DUMP`` names a directory, else None."""
+    directory = envs.ATOM_MEGA_INTERNODE_ROUTE_DUMP
+    if not directory:
+        return None
+    if rank not in _RECORDERS:
+        _RECORDERS[rank] = RouteRecorder(
+            directory, rank, envs.ATOM_MEGA_INTERNODE_ROUTE_DUMP_STEPS
+        )
+    return _RECORDERS[rank]
+
+
+def end_routing_step() -> None:
+    """Model-runner hook after each forward (no-op unless recording)."""
+    for recorder in _RECORDERS.values():
+        recorder.end_step()

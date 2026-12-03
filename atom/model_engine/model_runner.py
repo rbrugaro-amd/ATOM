@@ -4100,6 +4100,12 @@ class ModelRunner:
             self, batch, get_forward_context().spec_decode_metadata
         )
         hidden_states = self.run_model(input_ids, batch)
+        if envs.ATOM_MEGA_INTERNODE_ROUTE_DUMP:
+            from atom.model_ops.fused_moe.flydsl_mega_internode import (
+                end_routing_step,
+            )
+
+            end_routing_step()
         # The status this step deferred (`prepare_model`), after the launch.
         if self.spec_status_deferred:
             self.tokenID_processor.take_deferred_spec_status()
