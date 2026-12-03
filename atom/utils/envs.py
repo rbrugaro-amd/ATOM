@@ -101,6 +101,16 @@ def _graph_side_streams_default() -> str:
     return "0" if raw.isdigit() and int(raw) > 4 and _runs_on_gfx950() else "1"
 
 
+def _offload_pool_scale() -> str:
+    """ATOM_OFFLOAD_POOL_SCALE: "layers" (default) or "bytes"."""
+    raw = os.getenv("ATOM_OFFLOAD_POOL_SCALE", "").strip().lower()
+    if raw in ("", "layers"):
+        return "layers"
+    if raw == "bytes":
+        return "bytes"
+    raise ValueError(f"ATOM_OFFLOAD_POOL_SCALE must be layers or bytes, not {raw!r}")
+
+
 def _profiler_detail_env(name: str) -> bool:
     # Unset or empty falls back to ATOM_PROFILER_MORE, so the per-option flag
     # always wins when given and ATOM_PROFILER_MORE=1 alone still enables all.
@@ -1616,6 +1626,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # OFFLOAD_LOAD_WORKERS: its SLOT load path needs a serial load executor.
     "OFFLOAD_COPY_WORKERS": lambda: _int_env("OFFLOAD_COPY_WORKERS", 1),
     "OFFLOAD_LOAD_WORKERS": lambda: _int_env("OFFLOAD_LOAD_WORKERS", 1),
+    # How the in-process LMCache CPU budget is split across PP stages: by
+    # each stage's layer count ("layers") or its stored KV bytes ("bytes").
+    "ATOM_OFFLOAD_POOL_SCALE": _offload_pool_scale,
     # Opt-in (default off). Mooncake Store only: renew a load's lease keys on
     # the bounded renewal executor instead of blocking the scheduler thread.
     "ATOM_STORE_ASYNC_RENEW": lambda: _flag_env("ATOM_STORE_ASYNC_RENEW"),

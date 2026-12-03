@@ -57,6 +57,7 @@ from atom.kv_transfer.offload._block_gpu_connector import BlockGPUConnector
 from atom.kv_transfer.offload._offload_common import (
     OffloadSchedulerMixin,
     SaveLifecycle,
+    _stage_bytes_per_block,
     wait_save_fence,
 )
 from atom.kv_transfer.offload.dense.connector import (
@@ -5862,14 +5863,23 @@ def _pp_config(pp_rank: int, pp_size: int, num_hidden: int, draft_layers: int | 
     )
 
 
-def _budgets(pp_size, num_hidden, draft_layers, configured=256.0, partition=None):
+def _budgets(
+    pp_size,
+    num_hidden,
+    draft_layers,
+    configured=256.0,
+    partition=None,
+    stage_bytes_per_block=None,
+):
     from atom.kv_transfer.offload import config as offcfg
 
     out = []
     for rank in range(pp_size):
         cfg = SimpleNamespace(max_local_cpu_size=configured)
         offcfg.scale_cpu_size_for_pp(
-            cfg, _pp_config(rank, pp_size, num_hidden, draft_layers)
+            cfg,
+            _pp_config(rank, pp_size, num_hidden, draft_layers),
+            stage_bytes_per_block,
         )
         out.append(cfg.max_local_cpu_size)
     return out
@@ -5904,6 +5914,77 @@ def test_cpu_budget_split_counts_the_draft_layer_on_the_last_stage(monkeypatch):
     assert sum(budgets) == pytest.approx(1024.0)
     assert horizons == pytest.approx([horizons[0]] * 4)
     assert budgets[3] < budgets[0]
+
+
+# PP8, 93 target layers + 1 draft, where the last stage stores ~2.7x the KV
+# bytes per token of the others (a hybrid model with paged KV on some layers
+# only, plus the draft's rows on the last stage).
+_PP8_STAGE_BYTES = [1728] * 7 + [4608]
+
+
+def test_cpu_budget_split_by_layers_starves_the_stage_storing_the_most_bytes():
+    # The defect the bytes split fixes: by layer count the last stage gets
+    # about the others' share while it stores the most per token, so its token
+    # horizon is the shortest and a load (which needs every stage) misses
+    # there first.
+    budgets = _budgets(pp_size=8, num_hidden=93, draft_layers=1, configured=160.0)
+    horizons = [b / n for b, n in zip(budgets, _PP8_STAGE_BYTES)]
+
+    assert horizons[7] < 0.5 * min(horizons[:7])
+
+
+def test_cpu_budget_split_by_bytes_preserves_total_and_equalizes_horizon():
+    budgets = _budgets(
+        pp_size=8,
+        num_hidden=93,
+        draft_layers=1,
+        configured=160.0,
+        stage_bytes_per_block=_PP8_STAGE_BYTES,
+    )
+    horizons = [b / n for b, n in zip(budgets, _PP8_STAGE_BYTES)]
+
+    assert sum(budgets) == pytest.approx(160.0 * 8)
+    assert horizons == pytest.approx([horizons[0]] * 8)
+    assert budgets[7] == max(budgets)
+
+
+def test_cpu_budget_split_by_equal_bytes_is_even():
+    budgets = _budgets(
+        pp_size=4, num_hidden=78, draft_layers=1, stage_bytes_per_block=[512] * 4
+    )
+    assert budgets == pytest.approx([256.0] * 4)
+
+
+def test_cpu_budget_split_by_bytes_leaves_a_single_stage_alone():
+    budgets = _budgets(
+        pp_size=1, num_hidden=78, draft_layers=1, stage_bytes_per_block=[512]
+    )
+    assert budgets == [256.0]
+
+
+@pytest.mark.parametrize(
+    "stage_bytes_per_block",
+    [[512, 0, 512, 512], [512, 512, 512], [512, -1, 512, 512]],
+    ids=["zero-bytes-stage", "one-entry-short", "negative"],
+)
+def test_cpu_budget_split_by_bytes_rejects_a_malformed_stage_list(
+    stage_bytes_per_block,
+):
+    with pytest.raises(ValueError, match="one positive entry per PP stage"):
+        _budgets(
+            pp_size=4,
+            num_hidden=78,
+            draft_layers=1,
+            stage_bytes_per_block=stage_bytes_per_block,
+        )
+
+
+def test_stage_bytes_are_gathered_only_under_bytes_with_pp(monkeypatch):
+    # The default and a single stage return before the PP collective.
+    monkeypatch.delenv("ATOM_OFFLOAD_POOL_SCALE", raising=False)
+    assert _stage_bytes_per_block(SimpleNamespace(pipeline_parallel_size=8), 1) is None
+    monkeypatch.setenv("ATOM_OFFLOAD_POOL_SCALE", "bytes")
+    assert _stage_bytes_per_block(SimpleNamespace(pipeline_parallel_size=1), 1) is None
 
 
 # ---------------------------------------------------------------------------

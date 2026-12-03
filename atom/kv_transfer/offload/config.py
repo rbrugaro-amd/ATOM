@@ -16,7 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from math import isfinite
 from numbers import Integral
@@ -567,8 +567,11 @@ def validate_lmcache_lookup_scope(cfg: Any, world_size: int) -> None:
         )
 
 
-def scale_cpu_size_for_pp(cfg, config) -> None:
-    """Split the CPU offload budget across PP stages by layer count.
+def scale_cpu_size_for_pp(
+    cfg, config, stage_bytes_per_block: Sequence[int] | None = None
+) -> None:
+    """Split the CPU offload budget across PP stages by layer count, or by
+    stored KV bytes when `stage_bytes_per_block` is given.
 
     Give each stage a share proportional to its bound layer count so all
     stages reach the same token horizon. Loads are all-or-nothing across
@@ -576,6 +579,15 @@ def scale_cpu_size_for_pp(cfg, config) -> None:
 
     The last PP stage binds the draft KV layer (spec decode), so its
     layer count is one more than its target-model slice.
+
+    Layer count tracks bytes only when every stage stores the same bytes per
+    layer. A hybrid model keeps paged KV on some layers only, and a draft's
+    rows need not match a target layer's, so a stage can get the smallest
+    share while storing the most per token. `stage_bytes_per_block` is every
+    stage's stored bytes per KV block, in stage order (the stages share one
+    block size; `ATOM_OFFLOAD_POOL_SCALE=bytes` passes it). The share is then
+    proportional to it, which equalizes the horizon in tokens. The total
+    across stages is unchanged.
     """
     pp_size = int(getattr(config, "pipeline_parallel_size", 1) or 1)
     if pp_size <= 1:
@@ -607,23 +619,35 @@ def scale_cpu_size_for_pp(cfg, config) -> None:
     if pp_rank == pp_size - 1:
         local_layers += draft_layers
 
-    if local_layers <= 0 or total_layers <= 0:
+    share, whole, unit = local_layers, total_layers, "layers"
+    if stage_bytes_per_block is not None:
+        if len(stage_bytes_per_block) != pp_size or min(stage_bytes_per_block) <= 0:
+            raise ValueError(
+                "stage_bytes_per_block needs one positive entry per PP stage "
+                f"({pp_size}), got {list(stage_bytes_per_block)}"
+            )
+        share = int(stage_bytes_per_block[pp_rank])
+        whole = sum(int(b) for b in stage_bytes_per_block)
+        unit = "KV bytes per block"
+
+    if share <= 0 or whole <= 0:
         return
 
-    scaled = configured * pp_size * local_layers / total_layers
+    scaled = configured * pp_size * share / whole
     try:
         cfg.max_local_cpu_size = scaled
     except AttributeError:
         return
     logger.info(
         "LMCache CPU budget for PP stage %d/%d: %.2fGB -> %.2fGB "
-        "(%d/%d layers; total across stages unchanged at %.2fGB)",
+        "(%d/%d %s; total across stages unchanged at %.2fGB)",
         pp_rank,
         pp_size,
         configured,
         scaled,
-        local_layers,
-        total_layers,
+        share,
+        whole,
+        unit,
         configured * pp_size,
     )
 

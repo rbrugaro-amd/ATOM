@@ -197,6 +197,29 @@ class SaveLifecycle:
             self._release_source()
 
 
+def _stage_bytes_per_block(config, bytes_per_block: int) -> list[int] | None:
+    """Every PP stage's stored KV bytes per block, in stage order, under
+    `ATOM_OFFLOAD_POOL_SCALE=bytes` with PP; None otherwise, and the CPU
+    budget is then split by layer count.
+
+    Collective over the PP group, which holds one rank per stage in stage
+    order. Every stage joins: each builds its offload engine when it
+    registers its KV caches.
+    """
+    if envs.ATOM_OFFLOAD_POOL_SCALE != "bytes":
+        return None
+    if int(getattr(config, "pipeline_parallel_size", 1) or 1) <= 1:
+        return None
+    from aiter.dist.parallel_state import get_pp_group
+
+    pp = get_pp_group()
+    stages: list = [None] * pp.world_size
+    torch.distributed.all_gather_object(
+        stages, int(bytes_per_block), group=pp.cpu_group
+    )
+    return stages
+
+
 def build_offload_engine(
     config,
     *,
@@ -225,7 +248,9 @@ def build_offload_engine(
         cfg = offcfg.build_lmcache_config(getattr(config, "kv_transfer_config", None))
     # Only the worker engine allocates the CPU pool, so the per-stage split is
     # applied here and not on the scheduler-side lookup clients.
-    offcfg.scale_cpu_size_for_pp(cfg, config)
+    offcfg.scale_cpu_size_for_pp(
+        cfg, config, _stage_bytes_per_block(config, bytes_per_block)
+    )
     base_meta = offcfg.build_lmcache_metadata(config, cfg, world, rank)
     meta = ATOMRawBytesLMCacheMetadata(
         base_meta, atom_block_size=int(block_size), bytes_per_block=int(bytes_per_block)

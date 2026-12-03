@@ -96,6 +96,24 @@ def test_dp_sync_interval_env(monkeypatch, raw, expected):
     assert _get_envs().ATOM_DP_SYNC_INTERVAL == expected
 
 
+@pytest.mark.parametrize(
+    "raw, expected",
+    [(None, "layers"), ("", "layers"), ("layers", "layers"), (" Bytes ", "bytes")],
+)
+def test_offload_pool_scale_env(monkeypatch, raw, expected):
+    if raw is None:
+        monkeypatch.delenv("ATOM_OFFLOAD_POOL_SCALE", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_OFFLOAD_POOL_SCALE", raw)
+    assert _get_envs().ATOM_OFFLOAD_POOL_SCALE == expected
+
+
+def test_offload_pool_scale_env_rejects_an_unknown_mode(monkeypatch):
+    monkeypatch.setenv("ATOM_OFFLOAD_POOL_SCALE", "tokens")
+    with pytest.raises(ValueError, match="layers or bytes"):
+        _ = _get_envs().ATOM_OFFLOAD_POOL_SCALE
+
+
 class TestEnvsDefaults:
     """Test default values when env vars are NOT set."""
 
