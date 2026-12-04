@@ -10,6 +10,8 @@ Shared by every Mooncake user in ATOM: the KV connector
 
 from __future__ import annotations
 
+import os
+
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 
@@ -52,6 +54,22 @@ def parse_ib_devices(configured_devices: str) -> list[str]:
     )
 
 
+def _physical_gpu_index() -> int:
+    """The current rank's physical GPU index (visible -> physical, ROCR first)."""
+    import torch
+
+    visible_idx = torch.cuda.current_device()
+    visible_env = (
+        os.environ.get("ROCR_VISIBLE_DEVICES")
+        or os.environ.get("HIP_VISIBLE_DEVICES")
+        or os.environ.get("CUDA_VISIBLE_DEVICES")
+    )
+    if visible_env:
+        visible_list = [d for d in visible_env.split(",") if d != ""]
+        return int(visible_list[visible_idx])
+    return visible_idx
+
+
 def select_ib_devices(
     protocol: str,
     configured_devices: str,
@@ -65,6 +83,12 @@ def select_ib_devices(
         return []
     if configured_devices:
         return parse_ib_devices(configured_devices)
+    device_fmt = os.getenv("ATOM_MOONCAKE_IB_DEVICE_FMT", "")
+    if device_fmt:
+        # Per-rank template, e.g. ``ionic_{gpu}`` (``{gpu}`` = the rank's physical
+        # GPU index), for SR-IOV VFs whose PCIe topology shows every HCA at the
+        # same path depth but numbers the HCAs like the GPUs.
+        return [device_fmt.format(gpu=_physical_gpu_index())]
     if gpu_bdf is None:
         raise ValueError("the GPU's PCI address is required for RDMA device selection")
 
