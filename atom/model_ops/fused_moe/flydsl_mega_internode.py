@@ -41,11 +41,18 @@ The operator differs from ``MegaMoEV2`` where ATOM meets it:
   forward overwrites; every layer shares that buffer, so the layer gets a copy.
 * Concurrency. One forward in flight per instance, on one stream, and every
   CTA resident: no shared-expert side stream next to it, no TBO.
+* Shared expert (``ATOM_MEGA_INTERNODE_SHARED_IN=1``). A latent MoE block at
+  TP 1 whose shared MLP is per-token FP8 (``ptpc_fp8``) can hand it to the
+  operator (aiter ``shared_in``): the kernel computes it on CTAs that would
+  wait for the dispatch, and the layer gets its rows next to the routed ones
+  (``FusedMoE.forward_shared_in``). The operator is then built with the shared
+  expert's dims, which the block attaches to the layer before loading.
 """
 
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from typing import Any, Callable
 
 import torch
@@ -220,6 +227,7 @@ def operator_settings(op: Any) -> tuple:
         op.act,
         op.situ_beta,
         op.situ_linear_beta,
+        repr(getattr(op, "_shared", None)),
         tuple(sorted((getattr(op, "_s1_tile", None) or {}).items())),
         tuple(sorted((str(k), str(v)) for k, v in s2.items())),
         getattr(op, "buffer_layout", None),
@@ -277,11 +285,14 @@ def get_or_build_internode_op(
     w2_scale: torch.Tensor,
     quant: str = "a4w4",
     comm_quant: str | None = None,
+    shared_expert_dims: tuple[int, int] | None = None,
     operator_cls: Callable[..., Any] | None = None,
     gather: Callable[[Any], list] | None = None,
 ) -> Any:
     """The process's operator for this geometry, built on first use.
 
+    ``shared_expert_dims``: (hidden, intermediate) of a shared expert the
+    kernel computes too (see the module docstring), else None.
     ``operator_cls`` / ``gather`` default to aiter's operator and the EP
     group's all_gather_object; tests pass their own."""
     comm_quant = comm_quant or envs.ATOM_MEGA_INTERNODE_COMM_QUANT
@@ -305,6 +316,7 @@ def get_or_build_internode_op(
         situ_beta,
         situ_linear_beta,
         comm_quant,
+        shared_expert_dims,
     )
     op = _OPS.get(key)
     if op is not None:
@@ -335,6 +347,15 @@ def get_or_build_internode_op(
             situ_linear_beta=situ_linear_beta,
             comm_quant=comm_quant,
             gpus_per_node=GPUS_PER_NODE,
+            **(
+                {
+                    "shared_expert_dims": tuple(shared_expert_dims),
+                    "shared_block_m": envs.ATOM_MEGA_INTERNODE_SHARED_BLOCK_M,
+                    "shared_ctas": envs.ATOM_MEGA_INTERNODE_SHARED_CTAS,
+                }
+                if shared_expert_dims is not None
+                else {}
+            ),
         )
     check_settings_agree(op, gather or _gather_over_ep_group, key)
     _OPS[key] = op
@@ -344,7 +365,7 @@ def get_or_build_internode_op(
         logger.info(
             "[MEGA-INTERNODE] built: ep=%d experts/rank=%d hidden=%d inter=%d "
             "top-%d quant=%s comm_quant=%s act=%s betas=(%s, %s) "
-            "max_tok_per_rank=%d stage1=%s stage2=%s kernel=%s device_bytes=%s",
+            "max_tok_per_rank=%d shared=%s stage1=%s stage2=%s kernel=%s device_bytes=%s",
             world_size,
             experts // world_size,
             model_dim,
@@ -356,6 +377,7 @@ def get_or_build_internode_op(
             situ_beta,
             situ_linear_beta,
             mtpr,
+            shared_expert_dims,
             dict(s1),
             dict(getattr(op, "_s2_tuned", None) or {}),
             getattr(op, "stage1_kernel_name", None),
@@ -420,10 +442,35 @@ class MegaInternodeFusedExperts:
         self._layer = layer
         self._op = op
         self._recorder = recorder
+        self._shared_in = None
 
     @property
     def op(self) -> Any:
         return self._op
+
+    @property
+    def supports_shared_in(self) -> bool:
+        """Whether the operator was built with a shared expert."""
+        return getattr(self._op, "_shared", None) is not None
+
+    @contextmanager
+    def shared_in_call(self, shared_in: Any):
+        """Run the one forward inside the block with ``shared_in`` (an aiter
+        ``SharedExpertInput``); the yielded object's ``shared`` then holds the
+        shared expert's rows. The layer's forward owns the call, inside its
+        custom op, so every eager call and every capture sees it."""
+        if not self.supports_shared_in:
+            raise RuntimeError("the MegaMoEInternode operator has no shared expert")
+        if self._shared_in is not None:
+            raise RuntimeError("nested MegaMoEInternode shared_in calls")
+        result = _SharedResult()
+        self._shared_in = (shared_in, result)
+        try:
+            yield result
+        finally:
+            self._shared_in = None
+        if result.shared is None:
+            raise RuntimeError("the MoE forward did not reach MegaMoEInternode")
 
     def __call__(
         self,
@@ -460,15 +507,28 @@ class MegaInternodeFusedExperts:
             w2 if w2 is not None else layer.w2_weight,
             w2_scale if w2_scale is not None else layer.w2_weight_scale,
         )
+        pending = self._shared_in
         with torch.inference_mode(False), torch.no_grad():
             out = self._op.forward(
                 hidden_states.contiguous(),
                 topk_weights.to(torch.float32).contiguous(),
                 topk_ids.to(torch.int32).contiguous(),
                 mask_invalid_slots=True,
+                **({"shared_in": pending[0]} if pending is not None else {}),
             )
-        # The operator's output buffer is shared by every layer it serves.
+        if pending is not None:
+            out, shared = out
+            if pending[1].shared is not None:
+                raise RuntimeError("one shared_in call reached the operator twice")
+            # The operator's buffers are shared by every layer it serves.
+            pending[1].shared = shared.clone()
         return out.clone()
+
+
+class _SharedResult:
+    """The shared rows of one ``shared_in_call``."""
+
+    shared: torch.Tensor | None = None
 
 
 class RouteRecorder:

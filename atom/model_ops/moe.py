@@ -2967,6 +2967,11 @@ class MegaInternodeMxfp4MoEMethod(MegaMxfp4MoEMethod):
             w2=layer.w2_weight,
             w2_scale=layer.w2_weight_scale,
             quant=self.mega_quant,
+            shared_expert_dims=(
+                getattr(layer, "shared_in_dims", None)
+                if envs.ATOM_MEGA_INTERNODE_SHARED_IN
+                else None
+            ),
         )
         self.fused_experts = MegaInternodeFusedExperts(
             layer, op, route_recorder(ep.rank_in_group)
@@ -3900,6 +3905,43 @@ moe_forward_into_output_op = direct_register_custom_op(
     # Marking a read-only input view mutated makes AOT copy its owning tensor.
     mutates_args=["out"],
     fake_impl=moe_forward_into_output_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+def moe_forward_shared_in_fake(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    shared_x: torch.Tensor,
+    shared_x_scale: torch.Tensor,
+    shared_hidden: int,
+    layer_name: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty_like(hidden_states), hidden_states.new_empty(
+        (shared_x.shape[0], shared_hidden)
+    )
+
+
+def moe_forward_shared_in(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    shared_x: torch.Tensor,
+    shared_x_scale: torch.Tensor,
+    shared_hidden: int,
+    layer_name: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    config = get_current_atom_config()
+    layer = config.compilation_config.static_forward_context[layer_name]
+    return layer.forward_impl_shared_in(
+        hidden_states, router_logits, shared_x, shared_x_scale
+    )
+
+
+moe_forward_shared_in_op = direct_register_custom_op(
+    op_name="moe_forward_shared_in",
+    op_func=moe_forward_shared_in,
+    mutates_args=[],
+    fake_impl=moe_forward_shared_in_fake,
     tags=(torch.Tag.needs_fixed_stride_order,),
 )
 
@@ -5878,6 +5920,68 @@ class FusedMoE(torch.nn.Module):
             router_logits,
             self.layer_name,
         )
+
+    def attach_shared_in(
+        self,
+        dims: tuple[int, int],
+        weights: Callable[[], tuple[torch.Tensor, ...]],
+    ) -> None:
+        """Offer the block's per-token FP8 shared expert to a backend that
+        computes it in its kernel (MegaMoEInternode with
+        ATOM_MEGA_INTERNODE_SHARED_IN). ``dims``: (hidden, intermediate);
+        ``weights()``: the preshuffled gate_up / down weights and their channel
+        scales, looked up on use (they are laid out at load time). Before
+        loading: the backend's operator is built with these dims."""
+        self.shared_in_dims = (int(dims[0]), int(dims[1]))
+        self._shared_in_weights = weights
+
+    def shared_in_ready(self) -> bool:
+        """Whether `forward_shared_in` runs (static after loading)."""
+        fused = getattr(self.quant_method, "fused_experts", None)
+        return getattr(self, "_shared_in_weights", None) is not None and bool(
+            getattr(fused, "supports_shared_in", False)
+        )
+
+    def forward_shared_in(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        shared_x: torch.Tensor,
+        shared_x_scale: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The routed rows and the attached shared expert's rows of
+        ``shared_x`` (per-token FP8 + FP32 row scales), from one kernel."""
+        router_logits = self._routing_logits(hidden_states, router_logits)
+        return moe_forward_shared_in_op(
+            hidden_states,
+            router_logits,
+            shared_x,
+            shared_x_scale,
+            self.shared_in_dims[0],
+            self.layer_name,
+        )
+
+    def forward_impl_shared_in(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        shared_x: torch.Tensor,
+        shared_x_scale: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from aiter.ops.flydsl.kernels.mega_moe_internode import SharedExpertInput
+
+        gate_up, gate_up_scale, down, down_scale = self._shared_in_weights()
+        shared_in = SharedExpertInput(
+            shared_x.contiguous(),
+            shared_x_scale.reshape(-1).contiguous(),
+            gate_up,
+            gate_up_scale.reshape(-1),
+            down,
+            down_scale.reshape(-1),
+        )
+        with self.quant_method.fused_experts.shared_in_call(shared_in) as result:
+            routed = self.forward_impl(hidden_states, router_logits)
+        return routed, result.shared
 
     def combine_accepts_shared(self, rows: int) -> bool:
         """Whether this layer's routed combine adds a shared-expert output

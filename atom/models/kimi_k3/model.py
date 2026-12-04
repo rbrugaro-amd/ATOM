@@ -8,6 +8,7 @@ weights live under ``language_model.*`` in the checkpoint, so this module keeps
 the same object hierarchy and skips the vision tower/projector tensors.
 """
 
+import logging
 from collections.abc import Callable
 from typing import ClassVar
 
@@ -83,6 +84,8 @@ from atom.utils.region_graph import (
     prefill_token_graph_capture,
     token_graph,
 )
+
+logger = logging.getLogger("atom")
 
 # Keep the conservative floor: the sharded tail changes BF16 addition order.
 _MOE_ROW_SHARD_MIN_TOKENS = 8192
@@ -549,6 +552,25 @@ class KimiSparseMoeBlock(nn.Module):
                 else None
             )
 
+        # MegaMoEInternode can compute the per-token FP8 shared expert inside its
+        # kernel (ATOM_MEGA_INTERNODE_SHARED_IN): offer it to the experts before
+        # loading, so the operator is built with its dims. It reads the full
+        # hidden (not the latent), and at TP 1 needs no reduction.
+        self._shared_in = (
+            envs.ATOM_MEGA_INTERNODE_SHARED_IN
+            and self.use_latent_moe
+            and self.shared_experts is not None
+            and self.tp_size == 1
+        )
+        if self._shared_in:
+            self.experts.attach_shared_in(
+                (
+                    config.hidden_size,
+                    config.moe_intermediate_size * config.num_shared_experts,
+                ),
+                self._shared_in_weights,
+            )
+
         # Registered last, so its hook runs after the linears it merges.
         self.front_proj = (
             MergedBF16Linears(
@@ -575,6 +597,8 @@ class KimiSparseMoeBlock(nn.Module):
             and envs.ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD > 0
             and not tbo_active
             and self.experts.allows_concurrent_shared_stream
+            # The kernel computes the shared expert itself.
+            and not self._shared_in
         )
         # The split op's single-stream target row-shards a large step's latent
         # tail, so a latent block with TP takes the op with dual-stream off too.
@@ -602,6 +626,53 @@ class KimiSparseMoeBlock(nn.Module):
         self._defer_shared_add = self.shared_experts is not None and (
             self.use_latent_moe or self.tp_size == 1
         )
+
+    def _shared_in_weights(self) -> tuple[torch.Tensor, ...]:
+        gate_up, down = self.shared_experts.gate_up_proj, self.shared_experts.down_proj
+        return gate_up.weight, gate_up.weight_scale, down.weight, down.weight_scale
+
+    def _shared_in_ok(self) -> bool:
+        """Whether this block runs `_shared_in_forward` (static after loading):
+        the backend took the shared expert, and the shared MLP is per-token FP8
+        on (16, 16)-preshuffled weights, the layout the kernel reads."""
+        ok = getattr(self, "_shared_in_checked", None)
+        if ok is None:
+            gate_up, down = (
+                self.shared_experts.gate_up_proj,
+                self.shared_experts.down_proj,
+            )
+            ok = self.experts.shared_in_ready() and all(
+                linear.quant_type.value == QuantType.per_Token.value
+                and linear.weight.dtype == torch.float8_e4m3fn
+                and getattr(linear.weight, "is_shuffled", False)
+                and linear.bias is None
+                for linear in (gate_up, down)
+            )
+            self._shared_in_checked = ok
+            if not ok:
+                logger.warning(
+                    "%s: ATOM_MEGA_INTERNODE_SHARED_IN set, but the shared expert "
+                    "runs dense (backend or shared MLP quant does not fit)",
+                    self.prefix,
+                )
+        return ok
+
+    def _shared_in_forward(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Routed and shared branches from one MegaMoEInternode kernel. The
+        shared input is quantized the way its gate_up_proj would."""
+        gate_up = self.shared_experts.gate_up_proj
+        x_q, x_scale = gate_up.quant_func(
+            hidden_states, quant_dtype=gate_up.params_dtype, scale=None
+        )
+        routed_output, shared_output = self.experts.forward_shared_in(
+            self.routed_expert_down_proj(hidden_states),
+            self.gate(hidden_states),
+            x_q,
+            x_scale,
+        )
+        return self._apply_routed_norm_and_up_proj(routed_output), shared_output
 
     def _apply_routed_norm_and_up_proj(
         self, routed_output: torch.Tensor
@@ -791,6 +862,8 @@ class KimiSparseMoeBlock(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Routed and shared branches, returned unsummed where deferring is
         legal. See `forward` for why the add is worth deferring."""
+        if self._shared_in and self._shared_in_ok():
+            return self._shared_in_forward(hidden_states)
         if (
             self.front_proj is not None
             and self.front_proj.merged_weight is not None

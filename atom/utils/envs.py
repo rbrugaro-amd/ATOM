@@ -547,6 +547,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MEGA_INTERNODE_COMM_QUANT": lambda: os.getenv(
         "ATOM_MEGA_INTERNODE_COMM_QUANT", "fp8"
     ).lower(),
+    # MegaMoEInternode computes the model's shared expert inside its kernel
+    # (aiter shared_in: per-token FP8 shared MLP, latent MoE blocks at TP 1).
+    "ATOM_MEGA_INTERNODE_SHARED_IN": lambda: (
+        os.getenv("ATOM_MEGA_INTERNODE_SHARED_IN", "0") == "1"
+    ),
+    # Its m-tile rows (32 or 64) and how many CTAs run it (0: every CTA that
+    # reaches GEMM1).
+    "ATOM_MEGA_INTERNODE_SHARED_BLOCK_M": lambda: _int_env(
+        "ATOM_MEGA_INTERNODE_SHARED_BLOCK_M", 64
+    ),
+    "ATOM_MEGA_INTERNODE_SHARED_CTAS": lambda: _int_env(
+        "ATOM_MEGA_INTERNODE_SHARED_CTAS", 0
+    ),
     # Debug: directory to write this rank's MegaMoEInternode routing to (armed
     # by <dir>/START), and how many forward steps to keep.
     "ATOM_MEGA_INTERNODE_ROUTE_DUMP": lambda: os.getenv(
