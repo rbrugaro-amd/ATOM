@@ -618,3 +618,75 @@ def test_the_cache_store_lands_each_row_at_its_ring_slot():
     # Layer 0's planes and the untouched rows stay zero.
     assert kv[:2].eq(0).all()
     assert int(kv[2].ne(0).any(-1).any(-1).sum()) == len(pos)
+
+
+# --------------------------------------------------------------------------
+# P/D: the ring rides Mooncake's slot regions with the KDA state
+# --------------------------------------------------------------------------
+
+
+def _pd_builder(monkeypatch, connector="mooncake", slots=5):
+    kimi = gpu_stack_import("atom.model_ops.attentions.kimi_mla_gdn_attn")
+    gdn = gpu_stack_import("atom.model_ops.attentions.gdn_attn")
+    factory = gpu_stack_import("atom.kv_transfer.disaggregation.factory")
+    ring = _ring(window=10, lookahead=4, page=4, kv_heads=2, head_dim=3, layers=2)
+    conv = torch.zeros(3, slots, 4, 6)
+    ssm = torch.zeros(3, slots, 2, 2, 2)
+    monkeypatch.setattr(gdn, "slot_indexed_caches", lambda runner, replayssm: [conv, ssm])
+    monkeypatch.setattr(factory, "resolve_pd_backend", lambda cfg: connector)
+    runner = types.SimpleNamespace(
+        dspark_ring_kv=torch.zeros(2 * ring.layers, slots, ring.ring_tokens, 2, 3),
+        dspark_ring_tag=torch.full((1, slots, ring.ring_tokens), -1, dtype=torch.int32),
+        replayssm_write_pos=torch.zeros(slots, dtype=torch.int32),
+        has_mla_indexer=True,
+        hf_text_config=types.SimpleNamespace(model_type="kimi_linear"),
+        config=types.SimpleNamespace(
+            kv_transfer_config={"kv_connector": connector},
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            hf_config=types.SimpleNamespace(model_type="kimi_linear"),
+        ),
+    )
+    builder = object.__new__(kimi._KimiMLAGDNCommon)
+    builder.model_runner = runner
+    builder.replayssm = True
+    builder.__dict__["_dspark_ring"] = ring
+    builder._uses_paged_checkpoints = lambda: True
+    builder.slots_per_req = lambda: 1
+    builder._kda_slot_tp_segments = lambda n: [(7,)] * n
+    return kimi._KimiMLAGDNCommon, builder, ring, runner
+
+
+def test_pd_regions_carry_the_ring_after_the_kda_state(monkeypatch):
+    Common, builder, ring, runner = _pd_builder(monkeypatch)
+    regions, slots = Common.state_slot_regions(builder)
+    # conv and ssm for 3 KDA layers, the ReplaySSM cursor, then 2 K/V planes per
+    # draft layer and the tag plane.
+    assert slots == 5 and len(regions) == 6 + 1 + 2 * ring.layers + 1
+    kv_unit = ring.ring_tokens * 2 * 3 * 4
+    kv = runner.dspark_ring_kv
+    for plane, region in enumerate(regions[7:11]):
+        assert region.unit_bytes == kv_unit
+        assert region.total_bytes == slots * kv_unit
+        assert region.base_addr == kv.data_ptr() + plane * slots * kv_unit
+    tag = regions[11]
+    assert tag.base_addr == runner.dspark_ring_tag.data_ptr()
+    assert tag.unit_bytes == ring.ring_tokens * 4
+
+    tensors = Common._with_kda_disagg_regions(builder, types.SimpleNamespace(block_regions=[]))
+    # The cursor stays the one replicated KDA region though it is no longer last;
+    # K/V split by this rank's KV-head rows, the tags are the same on every rank.
+    assert tensors.slot_region_tp_replicated == [False] * 6 + [True] + [False] * 4 + [True]
+    assert tensors.slot_region_tp_segments[:7] == [(7,)] * 7
+    assert tensors.slot_region_tp_segments[7:11] == [(2 * 3 * 4,) * ring.ring_tokens] * 4
+    assert tensors.slot_region_tp_segments[11] is None
+
+
+def test_the_ring_follows_mooncake_pd_but_not_moriio(monkeypatch):
+    Common, builder, _, _ = _pd_builder(monkeypatch, connector="mooncake")
+    Common._check_window_ring(builder)
+    Common, builder, _, _ = _pd_builder(monkeypatch, connector=None)
+    Common._check_window_ring(builder)
+    Common, builder, _, _ = _pd_builder(monkeypatch, connector="moriio")
+    with pytest.raises(ValueError, match="P/D over moriio"):
+        Common._check_window_ring(builder)
