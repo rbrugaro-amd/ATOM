@@ -552,10 +552,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MEGA_INTERNODE_SHARED_IN": lambda: (
         os.getenv("ATOM_MEGA_INTERNODE_SHARED_IN", "0") == "1"
     ),
-    # Its m-tile rows (32 or 64) and how many CTAs run it (0: every CTA that
+    # Its m-tile rows (32, 64, 128; 128 measured best) and how many CTAs run it (0: every CTA that
     # reaches GEMM1).
     "ATOM_MEGA_INTERNODE_SHARED_BLOCK_M": lambda: _int_env(
-        "ATOM_MEGA_INTERNODE_SHARED_BLOCK_M", 64
+        "ATOM_MEGA_INTERNODE_SHARED_BLOCK_M", 128
     ),
     "ATOM_MEGA_INTERNODE_SHARED_CTAS": lambda: _int_env(
         "ATOM_MEGA_INTERNODE_SHARED_CTAS", 0
