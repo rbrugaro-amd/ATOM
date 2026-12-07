@@ -169,6 +169,7 @@ from atom.utils.forward_context import (
 )
 from atom.utils.gc_utils import freeze_gc_heap
 from atom.utils.h2d import PublicationOwner, PublicationRegistry, h2d_producer
+from atom.utils.hip_gem_pool import check_nic_pinned, nic_pinned_pool
 from atom.utils.region_graph import ReqGraph, TokenGraph
 from atom.utils.selector import attn_family, get_attn_backend, has_mla_indexer
 from atom.utils.sp_wrapper import SPModelWrapper
@@ -2495,11 +2496,17 @@ class ModelRunner:
             # Nothing to carve when every builder allocates its own (V4.1):
             # its arena comes from the same provider later, and asking for
             # zero bytes here would claim the provider's one pool for nothing.
-            buf = (
-                self._kv_pool_memory().allocate(total, self.device)
-                if total
-                else torch.zeros(0, dtype=torch.uint8, device=self.device)
-            )
+            # ATOM_KV_HIP_GEM_POOL=1: the provider's allocation runs inside the
+            # GEM MemPool so Mooncake registers this buffer with the NIC; see
+            # hip_gem_pool (inert, plain allocation, when unset).
+            with nic_pinned_pool(self.device):
+                buf = (
+                    self._kv_pool_memory().allocate(total, self.device)
+                    if total
+                    else torch.zeros(0, dtype=torch.uint8, device=self.device)
+                )
+            if total:
+                check_nic_pinned([("paged_pool", buf)], "the paged KV pool")
         elif buf.numel() < total:
             raise ValueError(
                 f"the imported paged pool holds {buf.numel()} B but this side's "
@@ -2577,9 +2584,12 @@ class ModelRunner:
         # `{"mamba_k_cache": ..., "mamba_v_cache": ...}`; for stateless
         # attentions it returns an empty dict (no-op). Values are setattr'd
         # on `self` so model layers can access them as `model_runner.<name>`.
-        per_req_state = self.attn_metadata_builder.allocate_per_req_cache(
-            self.pool_plan.entries
-        )
+        # Slot regions are registered with the NIC as well.
+        with nic_pinned_pool(self.device):
+            per_req_state = self.attn_metadata_builder.allocate_per_req_cache(
+                self.pool_plan.entries
+            )
+        check_nic_pinned(per_req_state.items(), "the per-request state pool")
         for name, value in per_req_state.items():
             setattr(self, name, value)
         # The pools are reachable through `self` only now, which is the
