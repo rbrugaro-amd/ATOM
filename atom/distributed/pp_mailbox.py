@@ -536,7 +536,11 @@ class PPMailbox:
             fabric=fabric_options_from_env(),
             trim_nccl_bank=envs.ATOM_PP_TRIM_BANK,
             check=envs.ATOM_PP_MAILBOX_CHECK,
-            full_bank=hasattr(inner, "block_bank"),
+            # A model with `block_bank` (main since #3577) allocates the full bank
+            # itself and takes only the preceding stages' prefix: hand it the
+            # closed blocks, not a full-size bank, or `block_bank` rejects the shape
+            # ("received block prefix does not match this PP stage").
+            full_bank=not hasattr(inner, "block_bank"),
         )
 
     # -- mailbox hops -------------------------------------------------------------------------------------------------
