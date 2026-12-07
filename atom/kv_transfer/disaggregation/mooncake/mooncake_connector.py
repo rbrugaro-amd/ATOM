@@ -1652,6 +1652,23 @@ class MooncakeConnector(KVConnectorBase):
 
         if self._rail_pool is not None:
             self._rail_pool.set_regions(reg_ptrs, reg_sizes)
+            # ATOM_PD_PREBUILD_RAILS=1: build the 7 non-primary rails here, at
+            # start-up, instead of inside the first write request that targets
+            # each (20-70 s per rail under PD_TRANSFER_DEADLINE_S = 120 s: req 0
+            # failed on every Spur arm). ATOM_PD_PREBUILD_RAILS_PARALLEL=1 builds
+            # them on one thread each.
+            if os.getenv("ATOM_PD_PREBUILD_RAILS", "0").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            ):
+                self._rail_pool.prebuild(
+                    parallel=os.getenv("ATOM_PD_PREBUILD_RAILS_PARALLEL", "0")
+                    .strip()
+                    .lower()
+                    in ("1", "true", "yes", "on")
+                )
         if self._landing is not None:
             # Registered and warmed up before any producer can learn its
             # address, and before CUDA graph capture.

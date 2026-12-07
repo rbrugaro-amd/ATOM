@@ -66,6 +66,63 @@ class RailEnginePool:
                 )
             if device in self._engines:
                 return self._engines[device]
+            return self._build_engine(device)
+
+    def prebuild(self, parallel: bool = False) -> int:
+        """Build every configured rail now instead of on its first write.
+
+        Without this, each rail's engine (``initialize`` plus one
+        ``register_memory`` per KV chunk, 20-70 s on an MI355X node) is built
+        inside the first write request that targets it, under the producer's
+        ``PD_TRANSFER_DEADLINE_S``: the first request after start-up spends
+        the rail bring-up of up to 7 rails inside its deadline and fails.
+        Called from ``register_kv_caches`` after ``set_regions`` so the cost
+        lands before ``ready to accept``. Holds the pool lock throughout: no
+        write request can observe a half-built pool. ``parallel`` builds the
+        missing rails on one thread each (engines are independent objects);
+        the default is serial, the order the lazy path would have used.
+        Returns the number of rails built; a rail that fails is recorded in
+        ``_errors`` exactly as a lazy failure would be, and the rest proceed.
+        """
+        started = time.monotonic()
+        with self._lock:
+            if self._regions is None:
+                raise RuntimeError("Rail memory regions are not ready")
+            todo = sorted(
+                d for d in self._devices if d not in self._engines and d not in self._errors
+            )
+            built = 0
+
+            def one(device):
+                try:
+                    self._build_engine(device)
+                    return True
+                except Exception:
+                    logger.exception("PD_RAIL_PREBUILD failed for %s", device)
+                    return False
+
+            if parallel and len(todo) > 1:
+                from concurrent.futures import ThreadPoolExecutor
+
+                with ThreadPoolExecutor(max_workers=len(todo)) as pool:
+                    built = sum(1 for ok in pool.map(one, todo) if ok)
+            else:
+                built = sum(1 for d in todo if one(d))
+        logger.info(
+            "PD_RAILS_PREBUILT built=%d of %d (parallel=%s, failed=%d) in %.1f s; "
+            "the first write on every rail starts without a bring-up inside "
+            "its deadline",
+            built,
+            len(todo),
+            parallel,
+            len(self._errors),
+            time.monotonic() - started,
+        )
+        return built
+
+    def _build_engine(self, device):
+        """Build and register one rail's engine; caller holds ``_lock``."""
+        if True:
             engine = None
             registered = []
             started = time.monotonic()
