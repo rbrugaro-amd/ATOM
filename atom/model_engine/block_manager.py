@@ -1980,9 +1980,47 @@ class BlockManager:
             return True
         if self.paged_state_checkpoints is not None:
             if self.paged_state_checkpoints.begin_restore(hit_hash, seq.state_slot):
+                self._note_state_resumed(seq, hit_hash)
                 return True
             return self._request_state_load(seq, hit_hash)
         return self._request_state_load(seq, hit_hash)
+
+    def _note_state_resumed(self, seq: Sequence, hit_hash: int) -> None:
+        """Tell the tier index which image `seq` continues from (an HBM
+        restore; tier loads record themselves in `request_load`). Only the
+        OFFLOAD_STATE_SUPERSEDE bookkeeping reads it."""
+        if self.state_offload is not None and hit_hash != -1:
+            self.state_offload.note_resumed(seq.id, hit_hash)
+
+    def _note_state_filed(
+        self,
+        seq: Sequence,
+        pos: int,
+        h: int,
+        snapshot_step: int = -1,
+        *,
+        aimed: bool = True,
+        own: bool | None = None,
+    ) -> None:
+        """A PAGE checkpoint of `seq` was filed under `h` at `pos`; the tier
+        index learns whose successor it is. A ladder (grid) rung is any
+        placement that is not this seq's own -- the prompt-end anchor, the
+        demand rung or a decode keep -- and is marked so it is never a
+        supersede target (the same rung is reached by every prompt sharing
+        the prefix). An unaimed position (`hash_decode_blocks`) is past the
+        prompt end, so it is this seq's own generation whatever its
+        `snapshot_step`. `own` overrides the classification when the caller
+        already snapped the positions (`plan_midstep`)."""
+        if self.state_offload is None or self.paged_state_checkpoints is None:
+            return
+        if own is None:
+            own = (
+                not aimed
+                or snapshot_step >= 0
+                or (seq.checkpoint_end_pos and pos == seq.checkpoint_end_pos)
+                or (seq.checkpoint_demand_pos and pos == seq.checkpoint_demand_pos)
+            )
+        self.state_offload.note_filed(seq.id, h, grid=not own)
 
     def allocate(self, seq: Sequence, num_cached_blocks: int = 0) -> bool:
         """Allocate blocks for `seq`. `num_cached_blocks` is the hit count
@@ -2292,6 +2330,7 @@ class BlockManager:
                 # Queued for the next batch, which gathers the image out of its
                 # PAGE units into the committed slot. What the caller holds is
                 # what it asked for.
+                self._note_state_resumed(seq, hit_hash)
                 return True
             # HBM does not have it. That used to be an invariant violation and
             # this used to raise -- `can_allocate` had shrunk the hit to a
@@ -2332,6 +2371,7 @@ class BlockManager:
         # `StateSlotPool.mark_speculative`. Here rather than in `claim`, which
         # `_set_hash` also calls to re-file a slot that nobody read.
         self.state.promote(src)
+        self._note_state_resumed(seq, hit_hash)
         shared = self.state.is_pinned(src)
         if not shared:
             self.state.claim(src)
@@ -2759,6 +2799,8 @@ class BlockManager:
             cache.checkpoint(seq, end, h, snapshot_step)
         if kept:
             seq.last_checkpoint_pos = pos
+            if self.paged_state_checkpoints in kept:
+                self._note_state_filed(seq, pos, h, snapshot_step, aimed=aimed)
         # The midstep half of the same moment. Here rather than at each of the
         # three prefill call sites because this is what they have in common:
         # the forward for `[base, base + num_new_tokens)` has completed, which
@@ -2789,6 +2831,7 @@ class BlockManager:
             chain = self._chain_to(seq, [], pos // self.hash_block_size)
             h = chain[-1] if chain else seq.cache_seed
             self.paged_state_checkpoints.checkpoint_when_scheduled(seq, h)
+            self._note_state_filed(seq, pos, h)
             seq.last_checkpoint_pos = pos
         return True
 
@@ -3337,6 +3380,27 @@ class BlockManager:
             self.chunks_cut_for_end += int(anchor < end)
             return anchor
         seq.midstep_reservations = cache.reserve_midstep(seq, positions)
+        if (
+            seq.midstep_reservations
+            and self.state_offload is not None
+            and self._state_checkpoint_cache is self.paged_state_checkpoints
+        ):
+            # The midstep twin of the `hash_blocks` filing hook: under a
+            # `readable_midstep` transfer (ATOM_GDN_STATE_MIDSTEP=1) the
+            # prompt's checkpoints are filed HERE and `checkpointers_at`
+            # excludes the class on the aimed path, so without this the tier
+            # index would see no prompt lineage at all -- and a grid rung
+            # filed here would go unmarked, i.e. unprotected. Own placements
+            # are the snapped anchor and the snapped demand; the rest is grid.
+            own_positions = {seq.midstep_anchor_pos}
+            if seq.checkpoint_demand_pos:
+                own_positions.add(
+                    snap_midstep_position(
+                        seq.checkpoint_demand_pos, start, end, self.midstep_grid
+                    )
+                )
+            for _slot, pos, h in seq.midstep_reservations:
+                self._note_state_filed(seq, pos, h, own=pos in own_positions)
         return end
 
     def commit_midstep(self, seq: Sequence) -> None:
@@ -3922,6 +3986,10 @@ class BlockManager:
         for block_id in reversed(seq.block_table):
             self.kv.free(block_id)
         seq.num_cached_tokens = 0
+        if self.state_offload is not None:
+            # The resume edge dies with the request; filed lineage does not
+            # (a store lands after its owner has finished).
+            self.state_offload.forget_request(seq.id)
         # The block table is gone, so nothing of this seq is hashed any more.
         # Covers preemption too, which frees through here and re-prefills.
         seq.num_hashed_tokens = 0

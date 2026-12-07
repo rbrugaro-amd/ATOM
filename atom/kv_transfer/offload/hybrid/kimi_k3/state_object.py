@@ -186,6 +186,36 @@ class StateByteCodec:
                     self._cache_keys[key] = None
             return ok
 
+    def release(self, h: int) -> bool:
+        """Free `h`'s image now (OFFLOAD_STATE_SUPERSEDE: a newer image of the
+        same request chain landed, so nothing will load this one again).
+        True when an entry was removed.
+
+        NOT under `_store_lock`: `put` holds that across the whole `_put`
+        (gather + D2H of an image, on the store executor), and this runs
+        inline on the worker's step thread (`_touch_states`), so taking it
+        would stall every step that carries a release behind an in-flight
+        store -- the very head-of-line coupling the inline path exists to
+        avoid. Only `_cache_lock` for the key set, and LMCache's own locks
+        inside `remove`. A load holds its own MemoryObj reference, so removing
+        the entry cannot free bytes a `get` is still unpacking. A `put` of the
+        SAME key racing this (its `_touch_key` dedup check passes, then the
+        entry is removed before `_put`'s `batched_put` lands, or after it) ends
+        either with the bytes present and indexed, or absent and indexed: the
+        latter is one failed load -> `forget`, the same false positive
+        LMCache's own LRU already produces, and the index withdraws a release
+        when it learns of a re-store before publishing it.
+        """
+        if self._storage is None:
+            return False
+        key = self.key(h)
+        with self._cache_lock:
+            tracked = self._cache_keys.pop(key, None) is not None
+        if not (tracked or self._storage.contains(key)):
+            return False
+        self._storage.remove(key)
+        return True
+
     def touch(self, h: int) -> TouchResult:
         """Refresh `h`'s image in LMCache's LRU, as a KV lookup does for its
         chunks; `GONE` when it is gone. A state hit is answered by
