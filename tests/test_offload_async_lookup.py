@@ -72,6 +72,9 @@ def _config():
         kv_cache_block_size=4,
         decode_context_parallel_size=2,
         tensor_parallel_size=1,
+        # Resolved by `Config` on 83d073f0b and read by `ChunkedOffloadScheduler.__init__`
+        # (`_min_load_tokens`); 0 = no request is below the floor, as the series' tree assumed.
+        offload_min_load_tokens=0,
     )
 
 
@@ -113,7 +116,17 @@ def _seq(req_id, n=24, *, cached=0, cache_seed=-1):
         token_ids=list(range(n)),
         block_table=[],
         status=SequenceStatus.WAITING,
+        # Read by ChunkedOffloadScheduler._is_offload_prefill_resume on 83d073f0b.
+        offload_loaded=False,
+        offload_load_failed=False,
     )
+
+
+def _inner(client):
+    """The client the scheduler was handed: 83d073f0b's `as_lookup_client` wraps
+    anything that is not a `LookupClient` in a `LookupClientAdapter` (every call
+    forwards), so the identity/isinstance checks look through it."""
+    return getattr(client, "client", client)
 
 
 def _wait_done(client, sid, timeout=5.0):
@@ -140,7 +153,7 @@ def closing():
 def test_flag_off_keeps_the_synchronous_client(monkeypatch):
     fake = _FakeLookupClient()
     sched = _scheduler(monkeypatch, fake, flag=False)
-    assert sched._lookup_client is fake
+    assert _inner(sched._lookup_client) is fake
     seq = _seq(1)
 
     sched.prefetch_lookups([seq])  # the plain client has no `submit`
@@ -156,7 +169,7 @@ def test_prefetched_answer_is_consumed_without_a_second_round_trip(
 ):
     fake = _FakeLookupClient()
     sched = _scheduler(monkeypatch, fake)
-    client = sched._lookup_client
+    client = _inner(sched._lookup_client)
     closing(client)
     assert isinstance(client, ThreadedLookupClient)
     seq = _seq(2)
@@ -182,7 +195,7 @@ def test_prefetched_answer_is_consumed_without_a_second_round_trip(
 def test_unready_prefetch_is_waited_for_not_sent_again(monkeypatch, closing):
     fake = _FakeLookupClient(gated=True)
     sched = _scheduler(monkeypatch, fake)
-    client = sched._lookup_client
+    client = _inner(sched._lookup_client)
     closing(client)
     seq = _seq(3)
 
@@ -203,7 +216,7 @@ def test_no_prefetch_falls_back_to_a_lookup_ahead_of_queued_prefetches(
 ):
     fake = _FakeLookupClient(gated=True)
     sched = _scheduler(monkeypatch, fake)
-    client = sched._lookup_client
+    client = _inner(sched._lookup_client)
     closing(client)
     queued = [_seq(10), _seq(11), _seq(12)]
     sched.prefetch_lookups(queued)
@@ -224,7 +237,7 @@ def test_request_aborted_while_its_lookup_runs_releases_the_pin_after_it_answers
 ):
     fake = _FakeLookupClient(gated=True)
     sched = _scheduler(monkeypatch, fake)
-    client = sched._lookup_client
+    client = _inner(sched._lookup_client)
     closing(client)
     seq = _seq(4)
     sched.prefetch_lookups([seq])
@@ -251,7 +264,7 @@ def test_request_aborted_while_its_lookup_is_queued_is_released_too(
 ):
     fake = _FakeLookupClient(gated=True)
     sched = _scheduler(monkeypatch, fake)
-    client = sched._lookup_client
+    client = _inner(sched._lookup_client)
     closing(client)
     running, queued = _seq(5), _seq(6)
     sched.prefetch_lookups([running, queued])
@@ -416,7 +429,7 @@ def test_failed_background_lookup_is_unpinned_and_retried_later(monkeypatch, clo
 def test_detached_lookup_reports_its_hit_as_a_save_floor(monkeypatch, closing):
     fake = _FakeLookupClient(hit=8, gated=True)
     sched = _scheduler(monkeypatch, fake)
-    client = sched._lookup_client
+    client = _inner(sched._lookup_client)
     closing(client)
     sched._min_load_tokens = 16
     seq = _seq(15, cached=16)

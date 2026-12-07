@@ -1229,7 +1229,7 @@ def _make_transfer_connector(prefill_data, captured):
     conn.done_sending = set()
     conn._wait_for_prefill_data = lambda _transfer_id: dict(prefill_data)
     conn._execute_block_slot_transfer = (
-        lambda request, target, src, dst, data, req_id, *, engine=None: captured.append(
+        lambda request, target, src, dst, data, req_id, *, engine=None, kv_cache_ready_event=None: captured.append(
             (request, target, src, dst, data, req_id, engine)
         )
         or True
@@ -2015,6 +2015,10 @@ def test_dcp_block_descriptors_are_streamed_in_bounded_batches():
     connector._per_block_bytes_list = [bytes_per_block, bytes_per_block]
     connector._block_region_roles = [MLA_KV_ROLE, MLA_KV_ROLE]
     connector._block_region_consumer_indices = None
+    # 0105: no draft own-pool rows on these fakes (set by register_kv_caches / __init__)
+    connector._draft_page_regions = frozenset()
+    connector._draft_page_geometry = {}
+    connector._draft_page_unrelayable = {}
     connector._block_unit_specs = None
     connector._block_head_major_runs = ()
     connector._unit_layout = None
@@ -2127,6 +2131,10 @@ def _pp_stage_connector(mc, nic, *, tp_size=1, tp_rank=0, ssm_segments=True):
     # This stage's one MLA layer is the peer's second, its one KDA layer the
     # peer's third (conv region 2, SSM region 5), then the shared cursor.
     connector._block_region_consumer_indices = [1]
+    # 0105: no draft own-pool rows on these fakes (set by register_kv_caches / __init__)
+    connector._draft_page_regions = frozenset()
+    connector._draft_page_geometry = {}
+    connector._draft_page_unrelayable = {}
     connector._swa_block_regions = []
     connector._slot_regions = [
         (_CONV_SRC, _CONV_BPS),
@@ -2277,6 +2285,10 @@ def test_dcp_index_staging_waits_for_request_ready_event(monkeypatch):
     connector._per_block_bytes_list = [mla_block_bytes, index_block_bytes]
     connector._block_region_roles = [MLA_KV_ROLE, INDEX_CACHE_ROLE]
     connector._block_region_consumer_indices = None
+    # 0105: no draft own-pool rows on these fakes (set by register_kv_caches / __init__)
+    connector._draft_page_regions = frozenset()
+    connector._draft_page_geometry = {}
+    connector._draft_page_unrelayable = {}
     connector._block_unit_specs = None
     connector._block_head_major_runs = ()
     connector._unit_layout = None
@@ -2346,6 +2358,10 @@ def test_dcp_index_staging_rejects_missing_request_ready_event():
     connector._per_block_bytes_list = [16 * 576, 16 * 144]
     connector._block_region_roles = [MLA_KV_ROLE, INDEX_CACHE_ROLE]
     connector._block_region_consumer_indices = None
+    # 0105: no draft own-pool rows on these fakes (set by register_kv_caches / __init__)
+    connector._draft_page_regions = frozenset()
+    connector._draft_page_geometry = {}
+    connector._draft_page_unrelayable = {}
     connector._block_unit_specs = None
     connector._block_head_major_runs = ()
     connector._unit_layout = None
@@ -2679,7 +2695,7 @@ def test_concurrent_pd_requests_keep_their_selected_engine(has_slot_data, matche
         conn._rail_pool = SimpleNamespace(get=engines.__getitem__)
     barrier = threading.Barrier(2)
 
-    def transfer(data, target, *_args, engine=None):
+    def transfer(data, target, *_args, engine=None, kv_cache_ready_event=None):
         # Both selections must finish before either write. Mutating the
         # connector's shared engine here would send a request on the wrong rail.
         barrier.wait(timeout=10)

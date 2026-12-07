@@ -73,7 +73,8 @@ class _FakeK3(PageUnitGeometryMixin):
         self._index = index_cache
 
     def _page_unit_index_cache(self):
-        return self._index
+        # 83d073f0b: a tuple of index planes (empty for plain MLA), iterated by `_page_unit_regions`.
+        return () if self._index is None else (self._index,)
 
 
 def _pool(index_layers=0):
