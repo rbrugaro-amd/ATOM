@@ -62,7 +62,7 @@ from atom.models.dspark_draft import (
 )
 from atom.models.qwen3 import Qwen3MLP
 from atom.spec_decode.draft_kv import DraftKvPoolSpec, draft_kv_dtype
-from atom.spec_decode.drafter import AuxCaptureSpec
+from atom.spec_decode.drafter import AuxCaptureSpec, tap_is_resident
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -417,7 +417,8 @@ class KimiK3DSparkGQA(DSparkDraftModel):
 
     # -- the target feature this draft was trained on ----------------------
 
-    def target_aux_capture_spec(self, layer_ids, hidden_size, target_layers):
+    @staticmethod
+    def target_aux_capture_spec(layer_ids, hidden_size, target_layers):
         """Tap the target's AGGREGATE stream, not its running prefix.
 
         Kimi-K3 does not carry a plain pre-norm residual stream. It carries a
@@ -432,6 +433,14 @@ class KimiK3DSparkGQA(DSparkDraftModel):
         (`KimiDecoderLayer.aggregate_hidden_state`). It is a per-draft
         contract: the MLA draft (`KimiK3DSpark`) wants the raw prefix, and gets
         it by not implementing this method.
+
+        Static on purpose: under pipeline parallelism every stage builds this
+        spec from the target's layers alone (`DSparkProposer.pp_aux_capture_spec`),
+        most of them without a draft. A stage arms only the taps it owns; a tap
+        another stage owns is a ``PPMissingLayer`` here and reaches the drafter
+        through ``PPAuxRelay``, which needs the stage that owns ``lid`` to own
+        its scoring layer ``lid + 1`` too (the mixture is formed where the
+        layer's return is still unfolded).
         """
         # lid -> the layer that scores lid's aggregate. Keyed by the layer's OWN
         # `layer_idx`, which is what the extract can read back off the module it
@@ -439,6 +448,7 @@ class KimiK3DSparkGQA(DSparkDraftModel):
         # the target's traced region, where an `id()`-keyed lookup would
         # graph-break.
         taps: dict[int, nn.Module] = {}
+        elsewhere: list[int] = []
         for lid in layer_ids:
             if lid == -1:
                 continue  # the embedding tap: no mixture below the first layer
@@ -448,6 +458,18 @@ class KimiK3DSparkGQA(DSparkDraftModel):
                 raise ValueError(
                     f"DSpark GQA aggregate tap on target layer {lid}: needs a "
                     f"successor layer in a {len(target_layers)}-layer stack"
+                )
+            if not tap_is_resident(target_layers, lid):
+                # Another PP stage owns this tap: it forms the aggregate there
+                # and relays it; this stage installs no hook for it.
+                elsewhere.append(lid)
+                continue
+            if not tap_is_resident(target_layers, lid + 1):
+                raise ValueError(
+                    f"DSpark GQA aggregate tap on target layer {lid}: its scoring "
+                    f"layer {lid + 1} runs on another pipeline stage; choose a "
+                    "partition (VLLM_PP_LAYER_PARTITION / ATOM_PP_LAYER_PARTITION) "
+                    "that keeps both on one stage"
                 )
             # The checkpoint arch is generic (see `hf_config_override`), so the
             # target is checked here, where its layers are known.
@@ -464,9 +486,12 @@ class KimiK3DSparkGQA(DSparkDraftModel):
             target_layers[lid].check_aggregate_source(target_layers[lid + 1])
             taps[lid] = target_layers[lid + 1]
 
-        if taps:
+        if taps or elsewhere:
             logger.info(
-                "DSpark GQA aggregate tap armed on target layers %s", sorted(taps)
+                "DSpark GQA aggregate tap armed on target layers %s"
+                " (owned by other pipeline stages: %s)",
+                sorted(taps),
+                elsewhere,
             )
 
         def extract(output, block):

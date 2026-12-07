@@ -481,6 +481,19 @@ class Drafter(abc.ABC):
         no capture). What a drafterless PP stage taps and relays on."""
         return None
 
+    @classmethod
+    def pp_aux_capture_spec(
+        cls, config: Config, target_model: nn.Module
+    ) -> AuxCaptureSpec | None:
+        """The aux capture EVERY PP stage arms for this drafter class, from the
+        config and the target model alone -- no draft instance, which only the
+        last stage builds. Default: the config-only ``aux_capture_spec``. A
+        flavor whose draft declares its own target feature resolves it here, so
+        the drafterless stages' relay taps (``PPAuxRelay``) and the last stage's
+        drafter hooks come from one spec: same ``layer_ids`` (hence the same
+        relay columns) and the same ``extract``."""
+        return cls.aux_capture_spec(config)
+
     def _aux_capture_spec(self) -> AuxCaptureSpec | None:
         """Declare which target layers to tap for aux hidden states and how to
         extract them. Default: the config-only ``aux_capture_spec``. The base

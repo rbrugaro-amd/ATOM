@@ -587,15 +587,26 @@ def _k3_target_stub(hidden=16, n_layers=16, block_size=4, enabled=True):
 def _gqa_spec(target, layer_ids, hidden=16):
     """Resolve `KimiK3DSparkGQA`'s capture spec without building the draft.
 
-    Called unbound on purpose: the method reads nothing off `self` (its inputs
-    are the tap ids, the target's hidden size, and the target's layers), and
-    constructing the real draft would want a loaded checkpoint, a TP group and
-    a GPU.
+    Off the CLASS on purpose: the method is static (its inputs are the tap ids,
+    the target's hidden size, and the target's layers), which is what lets a
+    drafterless PP stage build it; constructing the real draft would want a
+    loaded checkpoint, a TP group and a GPU.
     """
     mod = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
     return mod.KimiK3DSparkGQA.target_aux_capture_spec(
-        None, layer_ids, hidden, target.layers
+        layer_ids, hidden, target.layers
     )
+
+
+def _pp_stage_view(target, start, end):
+    """`target` as the PP stage owning layers [start, end) sees it: every other
+    layer is a `PPMissingLayer`, as `make_layers` builds them."""
+    utils = gpu_stack_import("atom.models.utils")
+    layers = [
+        layer if start <= i < end else utils.PPMissingLayer()
+        for i, layer in enumerate(target.layers)
+    ]
+    return types.SimpleNamespace(layers=layers)
 
 
 def test_gqa_draft_owns_a_capture_spec_that_feeds_the_aggregate(monkeypatch):
@@ -703,6 +714,126 @@ def test_gqa_draft_arms_the_embedding_tap_without_a_successor():
     pytest.importorskip("torch")
     spec = _gqa_spec(_k3_target_stub(n_layers=1), (-1,))
     assert spec.layer_ids == (-1,)
+
+
+# --------------------------------------------------------------------------
+# Pipeline parallelism: every stage builds the SAME spec without a draft
+# --------------------------------------------------------------------------
+#
+# The drafter lives on the last PP stage only; the taps mostly do not. Earlier
+# stages capture their own taps and relay them (`PPAuxRelay`), so they must
+# arm the aggregate extract too -- the default spec would relay the prefix, the
+# -6.43 pp feature. `DSparkProposer.pp_aux_capture_spec` resolves the draft
+# CLASS's static contract on every stage; the drafter arms from the same method.
+
+
+def test_gqa_draft_contract_is_static_so_drafterless_stages_can_build_it():
+    import inspect
+
+    mod = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    assert isinstance(
+        inspect.getattr_static(mod.KimiK3DSparkGQA, "target_aux_capture_spec"),
+        staticmethod,
+    )
+
+
+def test_gqa_draft_arms_only_the_taps_this_pp_stage_owns(monkeypatch):
+    """A middle stage: taps below and above it belong to other stages (no hook,
+    no successor check there), its own tap mixes exactly as without PP, and
+    `layer_ids` stays the full tuple so every stage derives the same columns."""
+    torch = pytest.importorskip("torch")
+    hidden = 16
+    target = _k3_target_stub(hidden=hidden, n_layers=16)
+    stage = _pp_stage_view(target, 4, 8)  # owns layers 4..7
+    spec = _gqa_spec(stage, (2, 6, 11), hidden=hidden)
+    assert spec.layer_ids == (2, 6, 11)
+
+    calls = _fake_attn_res_kernel(monkeypatch, [])
+    rows = 3
+    prefix, pending = torch.randn(rows, hidden), torch.randn(rows, hidden)
+    bank = torch.randn(rows, 6, hidden)
+    out = spec.extract((prefix, pending, None, bank), stage.layers[6])
+    assert out is calls[0]["result"]
+    res = target.layers[7].self_attention_attn_res
+    assert calls[0]["score_weight"] is res.score_weight
+    # The taps other stages own were never resolved here: their scoring layers
+    # are not this stage's to read, and the hook is never installed for them.
+    with pytest.raises(KeyError):
+        spec.extract((prefix, pending, None, bank), target.layers[2])
+
+
+def test_gqa_draft_refuses_a_tap_split_from_its_scoring_layer_by_a_pp_boundary():
+    """Tap 7 on a stage ending at layer 7: layer 8 (the scorer) is a
+    PPMissingLayer. Nothing can form the mixture here, so arming refuses the
+    partition instead of relaying the prefix."""
+    pytest.importorskip("torch")
+    stage = _pp_stage_view(_k3_target_stub(n_layers=16), 4, 8)
+    with pytest.raises(ValueError, match="another pipeline stage"):
+        _gqa_spec(stage, (7,))
+    # The same tap on a stage that owns layer 8 too is fine.
+    assert _gqa_spec(_pp_stage_view(_k3_target_stub(n_layers=16), 4, 9), (7,))
+
+
+def _pp_config(arch, layer_ids=(6, 11), hidden=16, pp=2):
+    spec_cfg = types.SimpleNamespace(
+        use_dspark=lambda: True,
+        draft_model_hf_config=types.SimpleNamespace(
+            architectures=[arch], dspark_target_layer_ids=list(layer_ids)
+        ),
+    )
+    return types.SimpleNamespace(
+        speculative_config=spec_cfg,
+        hf_config=types.SimpleNamespace(hidden_size=hidden),
+        pipeline_parallel_size=pp,
+    )
+
+
+def test_dspark_proposer_pp_spec_resolves_the_gqa_contract_from_the_class():
+    """`pp_aux_capture_spec` (what `PPAuxRelay.build` and, under PP, the
+    drafter's `_aux_capture_spec` call) needs no draft instance: the GQA class
+    yields its aggregate extract, the MLA class the default prefix extract."""
+    pytest.importorskip("torch")
+    proposer = gpu_stack_import("atom.spec_decode.dspark_proposer")
+    gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    gpu_stack_import("atom.models.kimi_k3_dspark")
+    target = _k3_target_stub(n_layers=16)
+
+    gqa = proposer.DSparkProposer.pp_aux_capture_spec(
+        _pp_config("K3DSparkGQAModel"), target
+    )
+    assert gqa.layer_ids == (6, 11)
+    assert gqa.extract is not proposer.DSparkProposer._extract_layer_hidden
+
+    mla = proposer.DSparkProposer.pp_aux_capture_spec(
+        _pp_config("K3DSparkModel"), target
+    )
+    assert mla.layer_ids == (6, 11)
+    assert mla.extract is proposer.DSparkProposer._extract_layer_hidden
+
+
+class _InstanceBoundDraft:
+    """A draft whose target contract reads `self` (V4.1's reads its config)."""
+
+    def target_aux_capture_spec(self, layer_ids, hidden_size, target_layers):
+        raise AssertionError("never called: PP is refused before the call")
+
+
+def test_dspark_proposer_pp_spec_refuses_an_instance_bound_contract(monkeypatch):
+    """A draft whose contract reads `self` cannot be rebuilt on a drafterless
+    stage: PP is refused up front, as before, rather than relaying a wrong
+    feature."""
+    pytest.importorskip("torch")
+    proposer = gpu_stack_import("atom.spec_decode.dspark_proposer")
+    drafter = gpu_stack_import("atom.spec_decode.drafter")
+    monkeypatch.setitem(
+        drafter.support_draft_model_arch_dict,
+        "InstanceBoundDraftModel",
+        f"{__name__}._InstanceBoundDraft",
+    )
+    with pytest.raises(NotImplementedError, match="instance-bound"):
+        proposer.DSparkProposer.pp_aux_capture_spec(
+            _pp_config("InstanceBoundDraftModel"), _k3_target_stub(n_layers=16)
+        )
 
 
 # --------------------------------------------------------------------------- #

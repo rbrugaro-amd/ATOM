@@ -1,3 +1,4 @@
+import inspect
 import logging
 
 import torch
@@ -14,10 +15,11 @@ from atom.spec_decode.drafter import (
     _resolve_decoder_layers,
     aux_blocks,
     pcp_aux_rows,
+    support_draft_model_arch_dict,
 )
 from atom.spec_decode.dspark_lossless import DSparkLossless
 from atom.spec_decode.dspark_verify import VerifyScheduler
-from atom.utils import envs
+from atom.utils import envs, resolve_obj_by_qualname
 from atom.utils.block_convert import kv_indices_generate_triton
 from atom.utils.block_tables import block_table_state
 from atom.utils.forward_context import get_forward_context
@@ -617,20 +619,51 @@ class DSparkProposer(Drafter):
             extract=cls._extract_layer_hidden,
         )
 
+    @classmethod
+    def _draft_model_class(cls, config) -> type[nn.Module]:
+        """The draft ``nn.Module`` class this config loads -- the same registry
+        entry ``Drafter.__init__`` instantiates on the last stage."""
+        draft_hf = config.speculative_config.draft_model_hf_config
+        return resolve_obj_by_qualname(
+            support_draft_model_arch_dict[draft_hf.architectures[0]]
+        )
+
+    @classmethod
+    def pp_aux_capture_spec(cls, config, target_model) -> AuxCaptureSpec | None:
+        """The spec every PP stage arms: the default, or the draft CLASS's own
+        ``target_aux_capture_spec`` when it is declared static (a staticmethod
+        or classmethod of the tap ids, the hidden size and the target's layers
+        alone, as ``KimiK3DSparkGQA``'s is), so a drafterless stage builds the
+        very spec the last stage's drafter arms with. An instance-bound contract
+        cannot be rebuilt without the draft, so it still refuses PP."""
+        spec = cls.aux_capture_spec(config)
+        if spec is None:
+            return None
+        model_class = cls._draft_model_class(config)
+        own = inspect.getattr_static(model_class, "target_aux_capture_spec", None)
+        if own is None:
+            return spec
+        if not isinstance(own, (staticmethod, classmethod)):
+            raise NotImplementedError(
+                f"{model_class.__name__} declares an instance-bound "
+                "target_aux_capture_spec, which pipeline parallelism cannot "
+                "reconstruct on a drafterless stage (declare it static)."
+            )
+        return model_class.target_aux_capture_spec(
+            spec.layer_ids, spec.hidden_size, _resolve_decoder_layers(target_model)
+        )
+
     def _aux_capture_spec(self) -> AuxCaptureSpec:
         """Resolve the draft's feature contract; the base owns capture buffers."""
+        if int(getattr(self.config, "pipeline_parallel_size", 1) or 1) > 1:
+            # Every stage must tap the same layers with the same extract, so the
+            # drafter resolves its spec exactly as the drafterless stages do
+            # (`PPAuxRelay.build`); the draft instance adds nothing to it.
+            return self.pp_aux_capture_spec(self.config, self.runner.model)
         spec = self.aux_capture_spec(self.config)
         own = getattr(self.model, "target_aux_capture_spec", None)
         if own is None:
             return spec
-        if int(getattr(self.config, "pipeline_parallel_size", 1) or 1) > 1:
-            # Drafterless PP stages can only rebuild the default spec; relaying
-            # it to a draft with its own contract would be silently wrong.
-            raise NotImplementedError(
-                f"{type(self.model).__name__} declares its own "
-                "target_aux_capture_spec, which pipeline parallelism cannot "
-                "reconstruct on a drafterless stage."
-            )
         # A draft's feature can need more of the target than the tapped
         # layer's return (Kimi-K3's aggregate is scored by the next layer).
         return own(
