@@ -117,6 +117,11 @@ def init_model_env(
         disable_custom_all_reduce=config.disable_custom_all_reduce,
         device_communicators=device_communicators,
     )
+    if config.pipeline_parallel_size > 1:
+        # Before anything is built from the split (#3594 port: kv_balanced partition).
+        from atom.models.utils import agree_pp_layer_partition
+
+        agree_pp_layer_partition(config.hf_config.num_hidden_layers)
     if config.pipeline_parallel_size == 1:
         # The group spans the devices that exist; apply_simulated_tp then
         # makes it *report* the logical width so layers shard that many ways.

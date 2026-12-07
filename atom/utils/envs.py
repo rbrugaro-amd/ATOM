@@ -122,6 +122,19 @@ def _optional_int_env(name: str, *, min_value: int | None = None) -> int | None:
     return value
 
 
+def _pp_layer_partition_mode() -> str:
+    """``ATOM_PP_LAYER_PARTITION``: unset or empty is "even". A typo raises,
+    because silently keeping the even split looks like the mode not helping."""
+    from atom.models.pp_partition import EVEN, PARTITION_MODES
+
+    mode = os.getenv("ATOM_PP_LAYER_PARTITION", "").strip().lower() or EVEN
+    if mode not in PARTITION_MODES:
+        raise ValueError(
+            f"ATOM_PP_LAYER_PARTITION must be one of {PARTITION_MODES}, got {mode!r}"
+        )
+    return mode
+
+
 def _non_negative_or_none(value: int | None) -> int | None:
     """A negative value clamps to 0; None stays None."""
     return None if value is None else max(0, value)
@@ -598,6 +611,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STATE_CHECKPOINT_DEMAND": lambda: (
         os.getenv("ATOM_STATE_CHECKPOINT_DEMAND", "1") == "1"
     ),
+    # Set to 0 so that restoring a PAGE-backed state checkpoint refreshes its
+    # place in the store's LRU only from its second restore on. A multi-turn
+    # session resumes from its last prompt-end anchor once and files a new one
+    # at the end of the same prefill, so the old image is spent the moment it
+    # is read; refreshed, it holds a slot as long as the live one, and a store
+    # full of such pairs keeps half the sessions it could. An image read twice
+    # (a prefix sessions share) is refreshed as before.
+    "ATOM_STATE_CHECKPOINT_REFRESH_FIRST_RESTORE": lambda: (
+        os.getenv("ATOM_STATE_CHECKPOINT_REFRESH_FIRST_RESTORE", "1") == "1"
+    ),
     # Tokens kept between the prompt-end state checkpoint and the prompt end,
     # at least; the backend's own successor room still applies when it is
     # larger. A chat template rewrites the tail of an assistant turn when the
@@ -619,6 +642,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # request holds more than two blocks per state checkpoint group (diagnostic).
     "ATOM_STATE_CHECKPOINT_CHECK_BLOCKS": lambda: (
         os.getenv("ATOM_STATE_CHECKPOINT_CHECK_BLOCKS", "0") == "1"
+    ),
+    # Kimi-K3 under PP: how many state checkpoint images the per-stage store
+    # holds, every stage the same count at its own image size. Unset sizes it
+    # from ATOM_PP_STATE_CHECKPOINT_KV_SHARE; negative keeps the images in KV
+    # blocks, where each takes the largest stage's block count on every stage.
+    "ATOM_PP_STATE_CHECKPOINT_SLOTS": lambda: _optional_int_env(
+        "ATOM_PP_STATE_CHECKPOINT_SLOTS"
+    ),
+    # Kimi-K3 under PP, ATOM_PP_STATE_CHECKPOINT_SLOTS unset: the share of the
+    # KV blocks the checkpoint store may cost, in [0, 1).
+    "ATOM_PP_STATE_CHECKPOINT_KV_SHARE": lambda: _finite_float_env(
+        "ATOM_PP_STATE_CHECKPOINT_KV_SHARE", 0.5, allow_zero=True
     ),
     # Set to 1 to read Qwen GDN state checkpoints out of the chunk kernel's
     # interior states instead of cutting prefill chunks onto them, on both the
@@ -1578,6 +1613,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # before the next stage's first layer (Kimi-K3); the receiver rebuilds the
     # full bank. Mailbox hops always do. Every stage must agree.
     "ATOM_PP_TRIM_BANK": lambda: os.getenv("ATOM_PP_TRIM_BANK", "0") == "1",
+    # How the layers split across PP stages when VLLM_PP_LAYER_PARTITION (an
+    # explicit list, which always wins) is unset: "even" (default) by count;
+    # "kv_balanced" for the largest KV pool every stage can page, which the
+    # drafter's KV on the last stage of a hybrid caps under "even". See
+    # atom/models/pp_partition.py.
+    "ATOM_PP_LAYER_PARTITION": lambda: _pp_layer_partition_mode(),
+    # kv_balanced: layers a stage may hold above the even split's largest
+    # stage, i.e. how much compute balance it may trade for pool. 0 keeps the
+    # even split's slowest stage.
+    "ATOM_PP_PARTITION_MAX_EXTRA_LAYERS": lambda: _int_env(
+        "ATOM_PP_PARTITION_MAX_EXTRA_LAYERS", 1, min_value=0
+    ),
     # Engram: read the n-gram tables with a device kernel over UVA instead of
     # gathering them on the host. Each rank's shard stays in host memory,
     # page-locked (`engram.host_memory.pin_rows`), not copied to HBM; the
@@ -1756,7 +1803,8 @@ def __getattr__(name: str):
 # FLA_COMPILER_MODE, FLA_CI_ENV,
 #   FLA_GDN_FIX_BT, FLA_USE_CUDA_GRAPH,
 #   FLA_TRIL_PRECISION             — FLA ops library
-# VLLM_PP_LAYER_PARTITION         — vLLM legacy (still active in models/utils.py)
+# VLLM_PP_LAYER_PARTITION         — vLLM legacy (still active in models/utils.py);
+#                                   wins over ATOM_PP_LAYER_PARTITION
 # VLLM_USE_MODELSCOPE             — vLLM legacy (benchmarks)
 # LMCACHE_EC_PIN_TIMEOUT_SEC      — LMCache library's own source-pin timeout;
 #                                   read in kv_transfer/offload/_offload_common.py
