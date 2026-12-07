@@ -363,7 +363,28 @@ SECOND_STAGE_ROWS = {
 }
 
 
-def kimi_builder(kv_transfer_config, pp_size=1, replayssm=False):
+class _SparseMLABase:
+    """`AiterMLAMetadataBuilder` for a DSA model on the second PP stage: its MLA
+    row, then its index row, numbered for the PP=1 peer (2 MLA rows, so the
+    index rows start at 2; the stage's index layer is the peer's second)."""
+
+    BLOCKS = 7
+    CONSUMER_INDICES = [1, 3]
+
+    def get_kv_transfer_tensors(self):
+        tensors = KVTransferTensors(
+            pages=[
+                PageRegion(KVTransferRegion(0x1000, 64 * self.BLOCKS, 64)),
+                PageRegion(KVTransferRegion(0x9000, 16 * self.BLOCKS, 16)),
+            ],
+            slot_regions=[],
+            block_region_consumer_indices=list(self.CONSUMER_INDICES),
+        )
+        tensors.set_block_count(self.BLOCKS)
+        return tensors
+
+
+def kimi_builder(kv_transfer_config, pp_size=1, replayssm=False, base=_MLABase):
     """A K3 builder over the relocation fixture's caches.
 
     Concrete rather than a `SimpleNamespace` because the method under test
@@ -371,7 +392,7 @@ def kimi_builder(kv_transfer_config, pp_size=1, replayssm=False):
     answer is the base class's to give.
     """
 
-    class _Builder(K3._KimiMLAGDNCommon, _MLABase):
+    class _Builder(K3._KimiMLAGDNCommon, base):
         def __init__(self):  # the real one wants a live ModelRunner
             pass
 
@@ -489,11 +510,29 @@ def test_moriio_keeps_refusing_pp():
         builder.get_kv_transfer_tensors()
 
 
-def test_a_sparse_mla_model_keeps_refusing_pp():
-    builder = kimi_builder({"kv_connector": "mooncake"}, pp_size=2)
+def test_a_sparse_mla_pp_stage_keeps_the_base_index_placement():
+    """Kimi-K3.1's DSA index rows follow the MLA rows; the base builder numbers
+    them for the peer, and the hybrid places only the MLA row and the KDA slots."""
+    builder = kimi_builder({"kv_connector": "mooncake"}, pp_size=2, base=_SparseMLABase)
     builder.model_runner.has_mla_indexer = True
 
-    with pytest.raises(NotImplementedError, match="sparse MLA indexer"):
+    tensors = builder.get_kv_transfer_tensors()
+
+    assert tensors.block_region_consumer_indices == [1, 3]
+    assert tensors.slot_region_consumer_indices == [3, 4, 5, 9, 10, 11]
+
+
+def test_a_sparse_mla_pp_stage_refuses_a_base_placement_that_disagrees():
+    """Base and hybrid both place the MLA row by layer number; if they differ,
+    a transfer would write one layer's KV over another's."""
+
+    class _Shifted(_SparseMLABase):
+        CONSUMER_INDICES = [0, 3]
+
+    builder = kimi_builder({"kv_connector": "mooncake"}, pp_size=2, base=_Shifted)
+    builder.model_runner.has_mla_indexer = True
+
+    with pytest.raises(RuntimeError, match="disagree"):
         builder.get_kv_transfer_tensors()
 
 
