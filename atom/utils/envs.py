@@ -621,6 +621,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STATE_CHECKPOINT_REFRESH_FIRST_RESTORE": lambda: (
         os.getenv("ATOM_STATE_CHECKPOINT_REFRESH_FIRST_RESTORE", "1") == "1"
     ),
+    # Kimi-K3 latent MoE: quantize `routed_expert_{up,down}_proj` (stored BF16
+    # in the checkpoint) to MXFP4 after load, as before #2776 made a layer the
+    # checkpoint stores unquantized stay BF16. ~7 GB/rank of replicated weight
+    # back to KV cache, and the MXFP4 GEMM + fused routed norm/quant. Only
+    # applies when the checkpoint's scheme for those layers is MXFP4 per_1x32.
+    "ATOM_K3_ROUTED_MXFP4": lambda: _flag_env("ATOM_K3_ROUTED_MXFP4"),
     # How the GDN/KDA `num_accepted_tokens` row (num_bonus + 1 per request, 1
     # elsewhere) reaches the GPU each spec-decode step. Three states, kept as
     # the raw string. Unset (or any other value): one blocking whole-row copy,
