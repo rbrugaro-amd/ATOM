@@ -137,6 +137,18 @@ class KimiK3DSparkGQAAttention(nn.Module):
 
         self.kv = KVCacheBinding(layer_num)
         self.block_attn = None
+        # [endpoints-local] ATOM_K3_DRAFT_ATTN=split_kv*: the split-KV read
+        # (`use_split_read`); None keeps `block_attn`'s.
+        self.split_read = None
+        self._split_q_max = None
+
+    def use_split_read(self, split_read, q_max: float | None) -> None:
+        """[endpoints-local] Read the block through `split_read` instead of
+        `block_attn`, which still checks the pool at bind. ``q_max`` is the
+        pool's fp8 range when the split read casts q to it, as
+        `DSparkGQABlockAttention` saturates q before its own cast."""
+        self.split_read = split_read
+        self._split_q_max = q_max
 
     def use_block_read(self, block_attn) -> None:
         """Read the block through `block_attn`, and bind only a pool it was
@@ -173,7 +185,10 @@ class KimiK3DSparkGQAAttention(nn.Module):
         # The write goes FIRST: the read takes the block's own T rows out of
         # the pool with the prefix, and the next block's prefix is these rows.
         self._write_kv(k, v, attn_metadata.slot_mapping[:n], k_cache, v_cache)
-        o = self._attend_non_causal(q, attn_metadata, k_cache, v_cache)
+        if self.split_read is not None:
+            o = self._attend_split_kv(q, k, v, attn_metadata, k_cache, v_cache)
+        else:
+            o = self._attend_non_causal(q, attn_metadata, k_cache, v_cache)
         return linear_out(self.o_proj(o))
 
     def _write_kv(self, k, v, slot_mapping, k_cache, v_cache) -> None:
@@ -215,6 +230,40 @@ class KimiK3DSparkGQAAttention(nn.Module):
             attn_metadata.context_lens[:bs],
             self.kv.k_scale,
             self.kv.v_scale,
+        )
+        return o.reshape(-1, self.num_heads * self.head_dim)
+
+    def _attend_split_kv(self, q, k, v, attn_metadata, k_cache, v_cache):
+        """[endpoints-local] The split-KV read (`ATOM_K3_DRAFT_ATTN`).
+
+        Same keys as `_attend_non_causal`, but only ``[0, context_lens - T)``
+        comes from the pool; the block's own T keys are the bf16 ``k``/``v``
+        just written (normed, roped, not saturated), so over an fp8 pool they
+        are not read back quantized. ``context_lens`` is left uncapped in this
+        mode (`KimiK3DSparkGQA.prepare_paged_block`), so the pool part stays
+        ``[0, anchor + 1)``, inside the allocation.
+        """
+        bs = attn_metadata.block_tables.shape[0]
+        q3 = q.view(-1, self.num_heads, self.head_dim)
+        if self._split_q_max is not None:
+            q3.clamp_(-self._split_q_max, self._split_q_max)
+        o = q3.new_empty(q3.shape)
+        # Float scales 1.0: the pool is stored at the unit scale
+        # (`DraftKvPoolSpec.kv_scale`, anything else refused at build).
+        self.split_read(
+            q3,
+            k_cache,
+            v_cache,
+            attn_metadata.block_tables,
+            attn_metadata.context_lens[:bs],
+            o,
+            self.block_attn.softmax_scale,
+            1.0,
+            1.0,
+            self.kv.k_scale,
+            self.kv.v_scale,
+            k_ext=k.view(-1, self.num_kv_heads, self.head_dim),
+            v_ext=v.view(-1, self.num_kv_heads, self.head_dim),
         )
         return o.reshape(-1, self.num_heads * self.head_dim)
 
@@ -294,6 +343,10 @@ class KimiK3DSparkGQA(DSparkDraftModel):
 
     block_attention_is_mla = False
     kv_pool_spec = DraftKvPoolSpec()
+    # [endpoints-local] Whether the layers read through the split-KV read
+    # (`ATOM_K3_DRAFT_ATTN`), which takes the block's keys from k/v rather
+    # than the pool; `prepare_paged_block` then leaves `ctx_lens` uncapped.
+    _split_block_kv = False
     # The base `_sample_block` hands the binding to the head's `sample_block`,
     # so `DSparkProposer` may arm lossless speculative sampling here.
     supports_lossless_draft = True
@@ -391,6 +444,57 @@ class KimiK3DSparkGQA(DSparkDraftModel):
         )
         for layer in self.layers:
             layer.self_attn.use_block_read(block_attn)
+        self._use_split_read(atom_config, attn, block_attn)
+
+    def _use_split_read(self, atom_config, attn, block_attn) -> None:
+        """[endpoints-local] ``ATOM_K3_DRAFT_ATTN=split_kv*``: swap every
+        layer's read for one shared split-KV read, built before any capture.
+        Logs which read is active either way, so a recipe that sets the flag
+        on an image without this patch is visible in the server log."""
+        from atom.spec_decode.draft_kv import draft_block_attn_mode
+
+        mode = draft_block_attn_mode()
+        if mode is None:
+            logger.info(
+                "DSpark GQA draft block read: aiter unified_attention "
+                "(DSparkGQABlockAttention, q cast to %s: %s; "
+                "ATOM_K3_DRAFT_ATTN unset)",
+                block_attn.kv_dtype,
+                block_attn.casts_q,
+            )
+            return
+        from atom.model_ops.attentions.dspark_draft_attn_splitkv import (
+            create_dspark_draft_attn,
+        )
+
+        T = int(atom_config.speculative_config.num_speculative_tokens)
+        split = create_dspark_draft_attn(
+            mode, torch.get_default_device(), max_bs=int(atom_config.max_num_seqs)
+        )
+        if not split.supports(attn.num_heads, attn.num_kv_heads, attn.head_dim, T):
+            raise ValueError(
+                f"ATOM_K3_DRAFT_ATTN={mode}: no split-KV read for "
+                f"{attn.num_heads} q / {attn.num_kv_heads} kv heads of "
+                f"{attn.head_dim} at block {T}; unset it for the aiter read"
+            )
+        # `split_kv` and `split_kv_fast` cast q to an fp8 pool's dtype inside
+        # the kernel; saturate first, as the aiter read does.
+        kv_dtype = block_attn.kv_dtype
+        q_max = (
+            float(torch.finfo(kv_dtype).max)
+            if kv_dtype.itemsize == 1 and getattr(split, "pool_dot", True)
+            else None
+        )
+        for layer in self.layers:
+            layer.self_attn.use_split_read(split, q_max)
+        self._split_block_kv = True
+        logger.info(
+            "DSpark GQA draft block read: %s (ATOM_K3_DRAFT_ATTN, pool %s, "
+            "q saturated to %s; context_lens uncapped)",
+            mode,
+            kv_dtype,
+            q_max,
+        )
 
     def prepare_paged_block(
         self,
@@ -413,7 +517,13 @@ class KimiK3DSparkGQA(DSparkDraftModel):
         alloc = self._alloc_cap.apply(
             allocated_pages, scheduled_bs, block_positions, slots, entry_tokens
         )
-        torch.minimum(ctx_lens, alloc, out=ctx_lens)
+        # [endpoints-local] The split-KV read takes only `[0, ctx_lens - T)` =
+        # `[0, anchor + 1)` from the pool, always inside the allocation, and the
+        # block's T keys from k/v; capping would drop real prefix keys there.
+        # Block rows past the allocation are still attended (from k/v), as in
+        # SGLang, though their writes are dropped.
+        if not self._split_block_kv:
+            torch.minimum(ctx_lens, alloc, out=ctx_lens)
 
     # -- the target feature this draft was trained on ----------------------
 
