@@ -216,9 +216,10 @@ def test_producer_advertises_remote_pp_size(pp_size):
     )
     mc.MooncakeConnectorScheduler.request_finished(sched, seq)
     assert seq.kv_transfer_params_output["remote_pp_size"] == pp_size
-    # One TP producer writes the whole state from its final slot; PP stages
-    # serve pre-sliced page tables, so PP keeps the full transfer.
-    assert seq.kv_transfer_params_output[mc.STATE_IN_SLOTS_PARAM] is (pp_size == 1)
+    # The whole state rides the final slot for a TP producer and a PP one
+    # alike: PP stages each write their layers' slot regions from the same
+    # delta-sliced request, so the consumer may keep its cached prefix.
+    assert seq.kv_transfer_params_output[mc.STATE_IN_SLOTS_PARAM] is True
     assert seq.kv_transfer_params_output["hash_block_size"] == 64
     assert seq.kv_transfer_params_output["block_size"] == 64
     assert seq.kv_transfer_params_output["dcp_size"] == 1
@@ -479,6 +480,65 @@ def test_per_request_state_is_incremental_only_when_it_arrives_whole(
 
     assert seq.kv_transfer_params["num_computed_blocks"] == expected
     assert seq.kv_transfer_params["src_block_skip_factor"] == 1
+
+
+def _whole_state_receive(mc, *, producer_block_size, producer_dcp_size):
+    # Kimi-K3 decode, 16-token pages at DCP4, admitting a stateful request a
+    # producer offers with the whole state in its final slot.
+    sched = _mooncake_consumer_scheduler(mc, block_size=16, dcp_size=4)
+    seq = _remote_prefill_seq(remote_hash_block_size=None)
+    seq.prompt_token_ids = list(range(3 * 64))
+    seq.kv_transfer_params["block_size"] = producer_block_size
+    seq.kv_transfer_params["dcp_size"] = producer_dcp_size
+    seq.kv_transfer_params[mc.STATE_IN_SLOTS_PARAM] = True
+    seq.has_per_req_cache = True
+    return sched, seq
+
+
+def test_whole_state_offer_survives_admission_when_the_pages_slice():
+    # A PP8/TP1 producer with the consumer's page size: the offer stands, the
+    # block manager may bind the cached prefix, and only the delta is asked.
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    sched, seq = _whole_state_receive(mc, producer_block_size=16, producer_dcp_size=1)
+
+    assert sched.get_num_new_matched_tokens(seq) == (len(seq.prompt_token_ids), True)
+    assert seq.kv_transfer_params[mc.STATE_IN_SLOTS_PARAM] is True
+    assert sched.receives_suffix_and_state(seq)
+
+    sched.update_state_after_alloc(seq)
+    assert seq.kv_transfer_params["num_computed_blocks"] == 2
+    assert seq.kv_transfer_params["src_block_skip_factor"] == 4
+
+
+def test_whole_state_offer_is_withdrawn_when_the_pages_cannot_be_sliced():
+    # Another page size: the full transfer that follows must not land on a
+    # reused prefix, so the key the block manager's gate reads is cleared
+    # before `can_allocate` asks.
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    sched, seq = _whole_state_receive(mc, producer_block_size=32, producer_dcp_size=1)
+
+    assert sched.get_num_new_matched_tokens(seq) == (len(seq.prompt_token_ids), True)
+    assert seq.kv_transfer_params[mc.STATE_IN_SLOTS_PARAM] is False
+    assert not sched.receives_suffix_and_state(seq)
+
+    sched.update_state_after_alloc(seq)
+    assert seq.kv_transfer_params["num_computed_blocks"] == 0
+
+
+def test_a_producer_without_the_offer_is_left_alone_at_admission():
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    sched, seq = _whole_state_receive(mc, producer_block_size=32, producer_dcp_size=1)
+    del seq.kv_transfer_params[mc.STATE_IN_SLOTS_PARAM]
+
+    assert sched.get_num_new_matched_tokens(seq) == (len(seq.prompt_token_ids), True)
+    assert mc.STATE_IN_SLOTS_PARAM not in seq.kv_transfer_params
+    assert not sched.receives_suffix_and_state(seq)
 
 
 def test_mismatched_producer_block_size_disables_incremental_transfer():

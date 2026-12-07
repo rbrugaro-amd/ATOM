@@ -1805,7 +1805,10 @@ class BlockManager:
         cached KV prefix is reusable without a checkpoint at its boundary, and
         only the PAGE delta past it has to be received. The connector slices
         the transfer by the same rule (`MooncakeConnectorScheduler.
-        _receive_prefix`).
+        _receive_prefix`), and withdraws the key before admission when it
+        cannot slice the producer's pages (`receives_suffix_and_state`). A PP
+        producer qualifies: its stages each write their layers' state from one
+        final slot.
         """
         if not seq.has_per_req_cache:
             return False

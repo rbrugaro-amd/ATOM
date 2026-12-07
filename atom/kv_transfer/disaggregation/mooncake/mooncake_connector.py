@@ -472,7 +472,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         # cached prefix only when the producer's SLOT transfer brings the whole
         # state, which the block manager's admission then relied on too
         # (`BlockManager.receives_whole_state`): the two must agree, or the
-        # transfer writes over prefix blocks this request shares.
+        # transfer writes over prefix blocks this request shares. A PP producer
+        # qualifies too: every stage receives this same sliced request and
+        # writes its own layers from it.
         if seq.has_per_req_cache and not (seq.kv_transfer_params or {}).get(
             STATE_IN_SLOTS_PARAM
         ):
@@ -530,10 +532,47 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             return self.block_size, self.dcp_size
         return None
 
+    def receives_suffix_and_state(self, seq: Sequence) -> bool:
+        """Whether `seq`'s receive skips the blocks this consumer holds and
+        brings the per-request state whole.
+
+        True for a remote prefill from a producer that writes the whole state
+        from its final slot (`STATE_IN_SLOTS_PARAM`) and pages KV so that this
+        consumer can slice the transfer (`_remote_page_geometry`). The block
+        manager's admission (`BlockManager.receives_whole_state`) and
+        `_receive_prefix` both follow this answer; the same name is what
+        upstream's suffix-delta design asks the connector (ROCm/ATOM#3572).
+        """
+        params = seq.kv_transfer_params or {}
+        return bool(
+            not self.is_producer
+            and params.get("do_remote_prefill")
+            and params.get(STATE_IN_SLOTS_PARAM)
+            and self._remote_page_geometry(params) is not None
+        )
+
     def get_num_new_matched_tokens(self, seq: Sequence) -> tuple[int, bool]:
         params = seq.kv_transfer_params or {}
 
         if params.get("do_remote_prefill"):
+            # Asked before `can_allocate`. A producer paging KV otherwise gets
+            # a full transfer, which must not land on a reused prefix: take
+            # its whole-state offer back so the block manager keeps its gate.
+            if params.get(STATE_IN_SLOTS_PARAM) and not self.receives_suffix_and_state(
+                seq
+            ):
+                logger.warning(
+                    "req %s: producer block_size=%r dcp_size=%r hash_block_size=%r "
+                    "cannot be sliced by consumer block_size=%d dcp=%d; the whole "
+                    "state offer is withdrawn and the prefix is not reused",
+                    seq.id,
+                    params.get("block_size"),
+                    params.get("dcp_size"),
+                    params.get("hash_block_size"),
+                    self.block_size,
+                    self.dcp_size,
+                )
+                params[STATE_IN_SLOTS_PARAM] = False
             return len(seq.prompt_token_ids), True
 
         return 0, False
@@ -811,11 +850,14 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             # its allocation overwrites local_slot_index with the destination.
             "remote_slot_index": final_state_slot,
             "prefix_cache_hit_tokens": getattr(seq, "prefix_cache_hit_tokens", 0),
-            # One TP producer writes the request's whole per-request state from
+            # The producer writes the request's whole per-request state from
             # its final slot, whatever PAGE delta the consumer asks for. Under
-            # PP each stage serves a pre-sliced page table instead, so PP keeps
-            # the full transfer.
-            STATE_IN_SLOTS_PARAM: self.pp_size == 1,
+            # PP every stage gets the same write request -- the delta-sliced
+            # page ids and this final slot -- and writes its own layers' slot
+            # regions from it (`_execute_block_slot_transfer`), so the state
+            # still arrives whole as the union of the stages. Chunked
+            # transfers return above and never set the key.
+            STATE_IN_SLOTS_PARAM: True,
         }
         logger.debug(
             "[PD-STATE-SLOT] producer-finished transfer_id=%s final_src_slot=%d",
@@ -1848,12 +1890,10 @@ class MooncakeConnector(KVConnectorBase):
         self._dispatch_ready_chunked_requests()
 
     def record_kv_cache_ready(self, req_ids: list[ReqId]) -> None:
-        """Record when this prefill batch's KV writes become visible to staging."""
-        if (
-            not self.is_producer
-            or (self._index_staging_pool_size == 0 and self._kv_staging is None)
-            or not req_ids
-        ):
+        """Record when this prefill batch's KV writes are visible to a reader."""
+        # Every producer records it: the block+slot (per-request state) path
+        # reads HBM straight from the NIC and gates on this event under PP.
+        if not self.is_producer or not req_ids:
             return
         ready_event = torch.cuda.Event()
         ready_event.record(torch.cuda.current_stream(self._cuda_device))
@@ -2769,6 +2809,14 @@ class MooncakeConnector(KVConnectorBase):
                     )
 
             if has_slot_data:
+                # The NIC reads the pages and the state slot straight from
+                # HBM, outside any stream. Under pipeline parallelism nothing
+                # the head observed orders this stage's side streams, so block
+                # the host on the stage's own readiness event before the first
+                # RDMA read (the stateless path below does the same inside
+                # `_execute_block_transfer`).
+                if kv_cache_ready_event is not None:
+                    kv_cache_ready_event.synchronize()
                 transfer_ok = self._execute_block_slot_transfer(
                     request_data,
                     target,
