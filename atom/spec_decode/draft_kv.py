@@ -490,12 +490,15 @@ class DraftRingKvBuilder(DraftKvBuilder):
         module.max_model_len = runner.config.max_model_len
         module.k_cache = k_cache
         module.v_cache = v_cache
+        # Slot-addressed like the KDA state it lives beside: block movers skip
+        # it, and the state tier and P/D slot regions carry it.
         return KVCacheTensor(
             layer_num=module.layer_num,
             k_cache=k_cache,
             v_cache=v_cache,
             k_scale=module.k_scale,
             v_scale=module.v_scale,
+            per_request_state=True,
         )
 
     def get_kv_transfer_tensors(self):
