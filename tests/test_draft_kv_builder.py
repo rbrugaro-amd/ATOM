@@ -848,3 +848,39 @@ def test_serving_binding_uses_the_drafts_builder_before_target_fallback(draft_ki
         }[draft_kind]
     )
     assert draft_calls == ([draft, shared] if draft_kind == "independent" else [])
+
+
+def test_ring_draft_layers_bind_as_per_request_state():
+    """The released K3.1 draft's ring is addressed by state slot, so the dense
+    offload codec must skip it as it skips the KDA state (the state tier moves
+    both) rather than cut it into the target's blocks."""
+    from atom.config import KVCacheTensor
+    from atom.spec_decode.draft_kv import DraftRingKvBuilder
+    from atom.spec_decode.dspark_window_ring import DSparkWindowRing
+
+    codec_mod = gpu_stack_import("atom.kv_transfer.offload.dense.kv_byte_codec")
+    ring = DSparkWindowRing(
+        layers=2, kv_heads=2, head_dim=4, window=8, lookahead=2, page_tokens=4,
+        kv_dtype=torch.float32,
+    )
+    runner = _runner(draft_layers=2)
+    runner.config = SimpleNamespace(max_model_len=4096, kv_cache_dtype="auto")
+    runner.dspark_ring_kv = torch.zeros(2 * ring.layers, 3, ring.ring_tokens, 2, 4)
+    builder = DraftRingKvBuilder(runner, ring)
+    module = next(m for m in runner.drafter.model if isinstance(m, _PagedAttention))
+    module.layer_num = 0
+    ring_kvt = builder.build_kv_cache_tensor(module)
+    assert ring_kvt.per_request_state
+
+    block = KVCacheTensor(
+        layer_num=1,
+        k_cache=torch.zeros(6, 4, 8),
+        v_cache=torch.zeros(6, 4, 8),
+        k_scale=None,
+        v_scale=None,
+    )
+    kv_caches = {"target": block, "draft": ring_kvt}
+    codec = codec_mod.DenseKVByteCodec(kv_caches, num_blocks=6, permit_per_request_state=True)
+    assert codec.bytes_per_block == 2 * 4 * 8 * 4
+    with pytest.raises(ValueError, match="per-request recurrent state"):
+        codec_mod.DenseKVByteCodec(kv_caches, num_blocks=6)

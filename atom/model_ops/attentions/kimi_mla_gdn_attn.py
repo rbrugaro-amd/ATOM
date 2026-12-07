@@ -120,7 +120,8 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         It lives in the committed state slot and travels as a PAGE checkpoint
         plane, so it needs the PAGE path, one slot per request (a rollback
         slot set would leave it behind), and neither PP nor PCP, which no ring
-        path covers. P/D moves `state_slot_regions`, which do not include it.
+        path covers. P/D over Mooncake moves it with the KDA state
+        (`state_slot_regions`); MoRIIO registers its own pools and has no ring.
         """
         from atom.kv_transfer.disaggregation.factory import resolve_pd_backend
 
@@ -137,14 +138,15 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             problems.append(f"PP {cfg.pipeline_parallel_size}")
         if cfg.prefill_context_parallel_size != 1:
             problems.append(f"PCP {cfg.prefill_context_parallel_size}")
-        if resolve_pd_backend(cfg.kv_transfer_config) is not None:
-            problems.append("P/D disaggregation")
+        connector = resolve_pd_backend(cfg.kv_transfer_config)
+        if connector not in (None, "mooncake"):
+            problems.append(f"P/D over {connector}")
         if problems:
             raise ValueError(
                 "the released Kimi-K3.1 DSpark draft keeps its window in the "
                 "Kimi-K3 KDA state slot, which needs a kimi_linear target, PAGE "
                 "checkpoints, ReplaySSM (one slot per request), PP=1, PCP=1 and "
-                "no P/D; this deployment has " + ", ".join(problems)
+                "P/D only over Mooncake; this deployment has " + ", ".join(problems)
             )
 
     def _copy_ring_slots(self, pairs) -> None:
@@ -359,12 +361,16 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             )
 
         tensors.slot_regions, tensors.num_slots = self.state_slot_regions()
-        tensors.slot_region_tp_segments = self._kda_slot_tp_segments(
-            len(tensors.slot_regions)
-        )
-        tensors.slot_region_tp_replicated = [False] * len(tensors.slot_regions)
-        if self.replayssm and tensors.slot_regions:
-            tensors.slot_region_tp_replicated[-1] = True
+        ring_segments = self._ring_slot_tp_segments()
+        num_kda = len(tensors.slot_regions) - len(ring_segments)
+        tensors.slot_region_tp_segments = self._kda_slot_tp_segments(num_kda) + [
+            segments for segments, _ in ring_segments
+        ]
+        tensors.slot_region_tp_replicated = [False] * num_kda + [
+            replicated for _, replicated in ring_segments
+        ]
+        if self.replayssm and num_kda:
+            tensors.slot_region_tp_replicated[num_kda - 1] = True
         # Only a decode at a larger TP reads the split, but the layout is the
         # model's and fixed by now: refuse here, on every deployment, rather
         # than on the first mixed-TP transfer.
@@ -838,6 +844,42 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             device="cuda",
         )
         return out
+
+    def state_slot_regions(self):
+        """The KDA state's regions, then the window ring's K/V planes and its
+        tag plane, each `(plane, slot) + unit` like the state caches, so a
+        P/D transfer carries the draft's window with the state it belongs to."""
+        from atom.kv_transfer.disaggregation.types import KVTransferRegion
+
+        regions, num_slots = super().state_slot_regions()
+        if _window_ring(self) is None:
+            return regions, num_slots
+        for plane in (self.model_runner.dspark_ring_kv, self.model_runner.dspark_ring_tag):
+            assert plane.is_contiguous() and plane.shape[1] == num_slots, (
+                f"DSpark window ring plane {tuple(plane.shape)} does not share the "
+                f"state pool's {num_slots} slots"
+            )
+            unit = math.prod(plane.shape[2:]) * plane.element_size()
+            for layer in range(plane.shape[0]):
+                regions.append(
+                    KVTransferRegion(
+                        base_addr=plane.data_ptr() + layer * num_slots * unit,
+                        total_bytes=num_slots * unit,
+                        unit_bytes=unit,
+                    )
+                )
+        return regions, num_slots
+
+    def _ring_slot_tp_segments(self) -> list[tuple[tuple[int, ...] | None, bool]]:
+        """`(segments, replicated)` of each ring region `state_slot_regions`
+        appends: a K/V unit is `R` rows of this rank's KV heads, split by head
+        blocks like the draft's QKV projection; the tag plane is the same on
+        every rank."""
+        ring = _window_ring(self)
+        if ring is None:
+            return []
+        row = ring.kv_heads * ring.head_dim * ring.kv_dtype.itemsize
+        return [((row,) * ring.ring_tokens, False)] * (2 * ring.layers) + [(None, True)]
 
     def relocate_state_slots(self, pairs) -> None:
         """Move the tail with the KDA state it shares a slot group with.
