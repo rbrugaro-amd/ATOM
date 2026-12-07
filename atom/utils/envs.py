@@ -621,6 +621,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STATE_CHECKPOINT_REFRESH_FIRST_RESTORE": lambda: (
         os.getenv("ATOM_STATE_CHECKPOINT_REFRESH_FIRST_RESTORE", "1") == "1"
     ),
+    # How the GDN/KDA `num_accepted_tokens` row (num_bonus + 1 per request, 1
+    # elsewhere) reaches the GPU each spec-decode step. Three states, kept as
+    # the raw string. Unset (or any other value): one blocking whole-row copy,
+    # the default for every config. "0": reset plus one blocking scalar store
+    # per request (the pre-#2590 path; Kimi-K3 C1). "1": one non-blocking
+    # pageable copy (#2590; Kimi-K3 C4/C8/C16). At C128 that copy collapsed
+    # DSpark acceptance ~20 min in (3.0 -> 1.5 toks/fwd), so it stays opt-in.
+    # Read once, when gdn_attn is imported.
+    "ATOM_K3_NUM_ACC_ASYNC": lambda: os.getenv("ATOM_K3_NUM_ACC_ASYNC", ""),
     # Tokens kept between the prompt-end state checkpoint and the prompt end,
     # at least; the backend's own successor room still applies when it is
     # larger. A chat template rewrites the tail of an assistant turn when the
