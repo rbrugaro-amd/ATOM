@@ -9,6 +9,11 @@ from atom.config import KVCacheTensor, kv_cache_torch_dtype
 from atom.model_ops.attentions.pool_layout.pool_rows import PoolRowsMixin
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import SubPoolSpec, page_pool
 
+#: `KVCacheTensor.own_pool_role` of a draft that owns a paged pool of its own
+#: (the RadixArk GQA DSpark drafter). Matches the `draft.` role prefix the P/D
+#: transfer gives the same rows (`draft_page_transfer.DRAFT_PAGE_ROLE_PREFIX`).
+DRAFT_OWN_POOL_ROLE = "draft"
+
 logger = logging.getLogger("atom")
 
 # This pool's one row space. Named, not a geometry: `make_kv_pool` already
@@ -364,13 +369,23 @@ class DraftKvBuilder(PoolRowsMixin):
         # the draft's attention reads it off its own binding, and anything that
         # walks `kv_cache_data` by block (the offload codec) must not see it.
         per_tensor = self._kv_scale is not None
-        return KVCacheTensor(
+        kvt = KVCacheTensor(
             layer_num=module.layer_num,
             k_cache=k_cache,
             v_cache=v_cache,
             k_scale=None if per_tensor else getattr(module, "k_scale", None),
             v_scale=None if per_tensor else getattr(module, "v_scale", None),
         )
+        # Names the pool these rows live in, for movers that walk
+        # `kv_cache_data` by block. The dense offload codec reads it to leave
+        # the draft's rows out of the CPU tier (OFFLOAD_SKIP_DRAFT_PAGES): they
+        # are a drafter's view of the prompt that only a prefill can produce
+        # and that the target never reads, so a CPU-tier hit without them is
+        # still a correct prefill -- the verify step rejects what a drafter
+        # proposes off stale rows. The P/D transfer does not read this field:
+        # it addresses the same rows through `get_kv_transfer_tensors`.
+        kvt.own_pool_role = DRAFT_OWN_POOL_ROLE
+        return kvt
 
     def get_kv_transfer_tensors(self):
         from atom.kv_transfer.disaggregation.types import KVTransferTensors

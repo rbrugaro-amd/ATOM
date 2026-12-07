@@ -67,6 +67,7 @@ class DenseKVByteCodec:
         num_blocks: int | None = None,
         *,
         permit_per_request_state: bool = False,
+        skip_own_pool_roles: Sequence[str] | frozenset[str] = frozenset(),
     ) -> None:
         """``kv_caches``: ordered ``{layer_name: KVCacheTensor}`` from
         ``register_kv_caches``. We flatten every movable per-layer tensor (K, V,
@@ -100,9 +101,38 @@ class DenseKVByteCodec:
         stale is silent wrong output. Skipping the tensor here used to hide that
         behind a successful registration; failing closed keeps those models off
         the dense path, which is where the pre-PR divisibility ``ValueError``
-        left them."""
+        left them.
+
+        ``skip_own_pool_roles`` names pools whose tensors are left out of the
+        byte layout altogether (neither saved nor restored). A speculative
+        drafter that owns a paged pool tags its ``KVCacheTensor`` entries with
+        ``own_pool_role`` (``draft_kv.DRAFT_OWN_POOL_ROLE``); with ``{"draft"}``
+        here, the CPU tier holds only the target's KV. The drafter's rows of a
+        prefix restored from the tier then stay unfilled on this engine: the
+        target forward is unaffected (it never reads them) and a decode that
+        drafts off them is still exact (verification rejects bad proposals),
+        at the cost of acceptance on that prefix. What it buys: the RadixArk
+        GQA drafter's 10 rows are 1,310,720 B per block against the K3 target's
+        221,184 B on a PP stage, a 6.9x larger save per token on that stage.
+        ``skipped_bytes_per_block`` / ``skipped_segments`` report what was
+        left out so the connector can log it."""
         self._segments: list[torch.Tensor] = []
+        skip_roles = frozenset(skip_own_pool_roles)
+        self.skipped_segments: int = 0
+        self.skipped_bytes_per_block: int = 0
+        skipped: list[torch.Tensor] = []
         for kvt in kv_caches.values():
+            role = getattr(kvt, "own_pool_role", None)
+            if role is not None and role in skip_roles:
+                for t in (
+                    getattr(kvt, "k_cache", None),
+                    getattr(kvt, "v_cache", None),
+                    getattr(kvt, "k_scale", None),
+                    getattr(kvt, "v_scale", None),
+                ):
+                    if t is not None and isinstance(t, torch.Tensor) and t.numel() > 0:
+                        skipped.append(t)
+                continue
             # A hybrid registers its per-request recurrent state in the same
             # dict, because the linear-attention forward reads it from
             # `kv_cache_data`. It is indexed by request slot, not by block, so
@@ -181,6 +211,10 @@ class DenseKVByteCodec:
             for t in self._segments
         ]
         self.bytes_per_block: int = sum(self._seg_block_bytes)
+        self.skipped_segments = len(skipped)
+        self.skipped_bytes_per_block = sum(
+            (int(t.numel()) // self.num_blocks) * t.element_size() for t in skipped
+        )
         self._fused_kv_staging = None
         if self._device.type == "cuda":
             try:

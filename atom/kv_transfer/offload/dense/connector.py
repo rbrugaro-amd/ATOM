@@ -35,6 +35,7 @@ Design:
 from __future__ import annotations
 
 import logging
+import os
 import time
 from contextlib import nullcontext
 
@@ -72,6 +73,20 @@ from atom.kv_transfer.offload.metadata import (
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
+
+
+def skipped_own_pool_roles() -> frozenset[str]:
+    """Own-pool roles the dense codec leaves out of the CPU tier.
+
+    ``OFFLOAD_SKIP_DRAFT_PAGES`` (default ``1``): a speculative drafter's own
+    paged KV (the RadixArk GQA DSpark drafter, `draft_kv.DRAFT_OWN_POOL_ROLE`)
+    is not saved to or restored from LMCache. Set ``0`` to keep the pre-patch
+    layout (every registered block-addressed tensor goes to the tier).
+    """
+    raw = os.environ.get("OFFLOAD_SKIP_DRAFT_PAGES", "1").strip().lower()
+    if raw in ("0", "false", "no", "off", ""):
+        return frozenset()
+    return frozenset({"draft"})
 
 
 # =====================================================================
@@ -128,7 +143,19 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
             kv_caches,
             num_blocks=num_blocks,
             permit_per_request_state=self._permit_per_request_state,
+            skip_own_pool_roles=skipped_own_pool_roles(),
         )
+        if self._codec.skipped_segments:
+            logger.info(
+                "LMCache offload worker rank=%d: OFFLOAD_SKIP_DRAFT_PAGES=1 leaves "
+                "%d draft own-pool tensors (%d B per block) out of the CPU tier; "
+                "the tier holds %d B per block instead of %d",
+                rank,
+                self._codec.skipped_segments,
+                self._codec.skipped_bytes_per_block,
+                self._codec.bytes_per_block,
+                self._codec.bytes_per_block + self._codec.skipped_bytes_per_block,
+            )
         # Shared opaque-uint8 engine build; the chunked GPU connector needs
         # cfg.chunk_size, so it's built inside the factory once cfg exists.
         self._engine, cfg, meta = build_offload_engine(
