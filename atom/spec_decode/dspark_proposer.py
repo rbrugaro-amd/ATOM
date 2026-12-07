@@ -75,6 +75,11 @@ class DSparkProposer(Drafter):
         self._verify_scheduler = (
             VerifyScheduler(runner) if self._confidence_schedule else None
         )
+        # Per-position draft confidence of the last propose, `[scheduled_bs,
+        # mtp_k]` in batch order, for the varlen verify scheduler
+        # (`ModelRunner._varlen_record_confidence`). None when the draft has no
+        # confidence head.
+        self.last_confidence: torch.Tensor | None = None
         # The draft rides the target's block tables. An MLA draft shares the
         # target's pool and so its DCP sharding, addressing in LOCAL (per-rank)
         # terms; a draft that declares a `kv_pool_spec` owns a pool outside
@@ -920,6 +925,13 @@ class DSparkProposer(Drafter):
         with record_function(f"propose_dspark[{label} T={num_draft}]"):
             draft_token_ids, confidence = pass_.run(running_bs, **staged)
         draft_token_ids = draft_token_ids[:scheduled_bs, : self.mtp_k]
+        if confidence is not None:
+            # compute_ell takes its batch size from confidence.shape and zips the
+            # resulting ell against batch.req_ids by position.
+            confidence = confidence[:scheduled_bs]
+        self.last_confidence = (
+            None if confidence is None else confidence[:, : self.mtp_k]
+        )
         # Confidence-scheduled verification. The hardware-aware prefix scheduler
         # consumes the confidence head to pick a per-request verify length
         # ell_r. We compute ell here and stash it; the actual variable-length
@@ -1300,6 +1312,9 @@ class DSparkProposer(Drafter):
         with record_function(f"propose_dspark[{label} T={T}]"):
             draft_token_ids, confidence = pass_.run(running_bs, **staged)
 
+        self.last_confidence = (
+            None if confidence is None else confidence[:scheduled_bs, : self.mtp_k]
+        )
         if self.verify_scheduler is not None:
             if confidence is not None:
                 self._set_verify_lengths(confidence, attn_metadata, scheduled_bs, T)
