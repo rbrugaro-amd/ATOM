@@ -60,6 +60,7 @@ from atom.utils.distributed.utils import (
 from atom.utils.gc_utils import (
     freeze_gc_heap,
     maybe_attach_gc_debug_callback,
+    maybe_attach_gc_pause_logger,
     tune_gc,
     unfreeze_gc_heap,
 )
@@ -500,6 +501,7 @@ class EngineCore:
         enable_orphan_reaping()  # orphans pin VRAM + IPC handles; see its docs
         tune_gc()
         maybe_attach_gc_debug_callback(name)
+        maybe_attach_gc_pause_logger(name)
 
     def _send_ready_signal(self):
         self.output_queue.put_nowait(("READY", self._ready_payload()))

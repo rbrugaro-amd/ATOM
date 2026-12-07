@@ -300,3 +300,48 @@ class PageUnitGeometryMixin:
                 "the unit geometry and the image size disagree"
             )
         return out
+
+    def page_unit_segments(
+        self, unit_ids: Sequence[int]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """`page_unit_views` as raw addresses and byte sizes, for the store's gather.
+
+        The same stream -- unit major, MLA row minor, trimmed to the spec's
+        `image_bytes` -- without one tensor view per (unit, row). A K3 image is
+        ~475 of those, and building them in Python is GIL time on the store
+        thread that the scheduler thread waits out (and, measured once, the
+        allocation that tripped a 426 ms gen-2 pass in that window).
+
+        Every region `_page_unit_regions` names, exactly like `page_unit_views`
+        on this tree: the MLA rows, then the index-cache planes a sparse-indexer
+        model rides in the same unit (`plane[unit]` in the view path; the
+        series' base never gathered those, so it sliced them off here -- on
+        83d073f0b that would store an image the view path reads differently).
+        `tests/test_k3_state_page_unit_segments.py` asserts the two paths are
+        byte-identical with and without an index cache.
+        """
+        from .layer_major_page_unit_geometry import (  # main renamed the MHA helper (#2636)
+            layer_major_page_unit_segments as mha_page_unit_segments,
+        )
+
+        base, stride = self._page_unit_regions()
+        store = checkpoint_store_of(self.model_runner)
+        if store is not None:
+            # Under the PP checkpoint store (#3594) a unit is one store entry
+            # and `_page_unit_regions` is that single region, so the ids are
+            # range-checked against the store's entries, as `page_unit_views`
+            # does, not against the KV pool's logical blocks.
+            logical_blocks = int(store.shape[0])
+        else:
+            cache = self._page_unit_kv_cache()
+            block = self.model_runner.block_size
+            logical_blocks = (cache.shape[1] * cache.shape[2]) // block
+        runtime = getattr(self.model_runner, "state_runtime", None)
+        spec = None if runtime is None else runtime.checkpoint_spec
+        budget = int(getattr(spec, "image_bytes", 0) or 0) if spec else 0
+        return mha_page_unit_segments(
+            (base, stride),
+            unit_ids,
+            entries=logical_blocks,
+            image_bytes=budget,
+        )
