@@ -395,8 +395,11 @@ class KVTransferTensors:
     num_slots: int = 0
     # Optional producer-local -> consumer-global mapping for non-uniform block
     # region layouts. Uniform per-layer groups leave this unset and use the
-    # connector's existing group-major inference.
-    block_region_consumer_indices: list[int] | None = None
+    # connector's existing group-major inference. A `None` entry is a region
+    # the backend could not place -- a draft's own-pool page `merge_pages`
+    # appended after the backend placed its own rows -- which the connector
+    # places by `semantic_role` in the consumer's region list at transfer.
+    block_region_consumer_indices: list[int | None] | None = None
     # Legacy field name: full per-request SLOT regions keyed by pool group.
     # `unit_bytes` includes compressor state and SWA, not just one ring.
     swa_block_regions: list[KVTransferRegion] = field(default_factory=list)
@@ -497,6 +500,22 @@ class KVTransferTensors:
         """
         if not other.pages:
             return
+        if self.block_region_consumer_indices is not None:
+            # A PP stage placed its own rows in the peer's list before the
+            # draft's were known; keep the map as long as the regions, with
+            # the draft's placed by role at transfer unless it placed them.
+            extra = other.block_region_consumer_indices
+            if extra is None:
+                extra = [None] * len(other.pages)
+            elif len(extra) != len(other.pages):
+                raise ValueError(
+                    "merged block_region_consumer_indices must match the "
+                    f"merged pages: {len(extra)} != {len(other.pages)}"
+                )
+            self.block_region_consumer_indices = [
+                *self.block_region_consumer_indices,
+                *extra,
+            ]
         self.pages.extend(other.pages)
         self.tp_replication_factor = math.gcd(
             self.tp_replication_factor, other.tp_replication_factor

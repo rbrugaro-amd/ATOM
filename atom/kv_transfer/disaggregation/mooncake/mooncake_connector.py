@@ -40,6 +40,14 @@ from atom.kv_transfer.disaggregation.chunked_prefill import (
     PrefillHandoff,
     chunked_topology_supported,
 )
+from atom.kv_transfer.disaggregation.draft_page_transfer import (
+    DraftPageGeometry,
+    consumer_draft_slice,
+    draft_page_descriptors,
+    is_draft_page_role,
+    place_draft_pages_by_role,
+    relayout_needed,
+)
 from atom.kv_transfer.disaggregation.gather import GatherLayout, gather_units
 from atom.kv_transfer.disaggregation.mooncake.endpoint import (
     DEFAULT_HANDSHAKE_PORT,
@@ -1179,7 +1187,15 @@ class MooncakeConnector(KVConnectorBase):
         self._has_slot_regions: bool = False
         # (base_addr, bytes_per_block) per region
         self._block_regions: list[tuple[int, int]] = []
-        self._block_region_consumer_indices: list[int] | None = None
+        # None entries: a draft's own-pool regions, placed by role per transfer.
+        self._block_region_consumer_indices: list[int | None] | None = None
+        # Regions of a draft's own KV pool (`DraftKvPoolSpec`), and the
+        # producer-side geometry `draft_page_descriptors` relays them by.
+        self._draft_page_regions: frozenset[int] = frozenset()
+        # None: a region only a consumer of this producer's own TP and DCP can
+        # take (whole-block copy), with the reason it cannot be relaid out.
+        self._draft_page_geometry: dict[int, DraftPageGeometry | None] = {}
+        self._draft_page_unrelayable: dict[int, str] = {}
         # Sliding-window regions, keyed by the request's state slot (not by the
         # compressed block_table above). Kept whole rather than as
         # `(base, unit)` because a window region may be reverse-indexed, and
@@ -1428,6 +1444,7 @@ class MooncakeConnector(KVConnectorBase):
 
         # Populate block/slot region lists for transfer offset computation
         self._block_regions = [(r.base_addr, r.unit_bytes) for r in tt.block_regions]
+        self._block_region_roles = [r.semantic_role for r in tt.block_regions]
         self._block_region_consumer_indices = getattr(
             tt, "block_region_consumer_indices", None
         )
@@ -1439,6 +1456,32 @@ class MooncakeConnector(KVConnectorBase):
                 f"{len(self._block_region_consumer_indices)} != "
                 f"{len(self._block_regions)}"
             )
+        # A draft with a pool of its own (`DraftKvPoolSpec`) appends its K/V
+        # rows after the backend's, which a PP stage placed before they were
+        # known (`merge_pages` pads the map with None). Such a row is placed
+        # by role per transfer, and moved by `draft_page_descriptors`: it is
+        # TP-sharded by head and spans `block_size * dcp` tokens an entry on
+        # the consumer, so neither the whole-block copy nor the MLA token
+        # relayout lines its bytes up.
+        unplaced = [
+            i
+            for i, c in enumerate(self._block_region_consumer_indices or ())
+            if c is None
+        ]
+        for i in unplaced:
+            if not is_draft_page_role(self._block_region_roles[i]):
+                raise ValueError(
+                    f"block region {i} ({self._block_region_roles[i]!r}) has no "
+                    "consumer index; only a draft's own-pool regions may be "
+                    "placed by role"
+                )
+        self._draft_page_regions = frozenset(
+            i
+            for i, role in enumerate(self._block_region_roles)
+            if is_draft_page_role(role)
+        )
+        self._draft_page_geometry = {}
+        self._draft_page_unrelayable = {}
         # Window regions, transferred one whole entry per state slot.
         self._swa_block_regions = list(tt.swa_block_regions)
         self._slot_regions = [(r.base_addr, r.unit_bytes) for r in tt.slot_regions]
@@ -1466,8 +1509,29 @@ class MooncakeConnector(KVConnectorBase):
 
         self.kv_caches_base_addr = [r.base_addr for r in tt.block_regions]
         self._per_block_bytes_list = [r.unit_bytes for r in tt.block_regions]
-        self._block_region_roles = [r.semantic_role for r in tt.block_regions]
         self._block_head_major_runs = tuple(page.head_major_runs for page in tt.pages)
+        for i in sorted(self._draft_page_regions):
+            # Not refused here: a pool this producer cannot relay out (a DCP
+            # producer's entry spans several blocks) still serves a consumer
+            # of the same TP and DCP by whole-block copy, as it does today.
+            geo, why = DraftPageGeometry.try_from_page(
+                self.block_size,
+                self._per_block_bytes_list[i],
+                self._block_head_major_runs[i],
+            )
+            self._draft_page_geometry[i] = geo
+            if geo is None:
+                self._draft_page_unrelayable[i] = why
+        if self._draft_page_regions:
+            logger.info(
+                "Draft own-pool PAGE regions %s: %d relayable to another TP/DCP, "
+                "%d whole-block only (producer TP %d, DCP %d)",
+                sorted(self._draft_page_regions),
+                sum(g is not None for g in self._draft_page_geometry.values()),
+                len(self._draft_page_unrelayable),
+                self.tp_size,
+                self.dcp_size,
+            )
         self._unit_layout = _pack_unit_layout(tt.pages)
         self._block_unit_specs = self._unit_layout and tuple(
             page.unit_spec for page in tt.pages
@@ -3055,12 +3119,26 @@ class MooncakeConnector(KVConnectorBase):
             )
             roles = request_data.get("consumer_region_roles")
             bpb = request_data.get("consumer_block_bpb")
+            if self._block_region_consumer_indices is not None:
+                # A draft's own-pool rows, unplaced by the PP stage's
+                # backend, land at the consumer region of the same role.
+                try:
+                    cmap = place_draft_pages_by_role(
+                        cmap, self._block_region_roles, roles
+                    )
+                except ValueError as e:
+                    raise RuntimeError(f"req {req_id}: {e}") from e
+            # A draft's own-pool rows are cut by head and token below
+            # (`_draft_page_descriptors`) when the consumer's TP or DCP is not
+            # ours; any other per-head region is not. At our own geometry they
+            # are whole blocks of the same width, checked as every region is.
+            relayout = self._draft_relayout_needed(request_data)
             per_head = [
                 role
-                for role, runs in zip(
-                    self._block_region_roles, self._block_head_major_runs
+                for i, (role, runs) in enumerate(
+                    zip(self._block_region_roles, self._block_head_major_runs)
                 )
-                if runs is not None
+                if runs is not None and i not in self._draft_page_regions
             ]
             consumer_tp = per_head and int(
                 request_data.get("consumer_tp_size", self.tp_size)
@@ -3089,6 +3167,19 @@ class MooncakeConnector(KVConnectorBase):
                         f"Region role mismatch for req {req_id}: local region "
                         f"{i} is {role!r}, but consumer region {c} is {roles[c]!r}"
                     )
+                if relayout and i in self._draft_page_regions:
+                    # The consumer's width follows its TP and DCP, not ours;
+                    # checked against both, and refused if the geometry does
+                    # not explain it.
+                    if bpb is None:
+                        raise RuntimeError(
+                            f"req {req_id}: the consumer publishes no region "
+                            f"byte widths, which relaying {role!r} to TP "
+                            f"{request_data.get('consumer_tp_size')} DCP "
+                            f"{request_data.get('consumer_dcp_size')} needs"
+                        )
+                    self._draft_page_slice(i, request_data, bpb[c], req_id)
+                    continue
                 if bpb is not None and bpb[c] != self._per_block_bytes_list[i]:
                     raise RuntimeError(
                         f"Region byte-size mismatch for req {req_id}: producer "
@@ -3204,6 +3295,68 @@ class MooncakeConnector(KVConnectorBase):
         run_src, run_dst, run_len = token_runs
         return src_base + run_src * unit, dst_base + run_dst * unit, run_len * unit
 
+    def _draft_relayout_needed(self, request_data: dict) -> bool:
+        """Whether this request's consumer holds a draft own-pool block in a
+        shape other than ours (its TP or DCP differs), so the draft regions
+        take `_draft_page_descriptors` instead of the whole-block copy."""
+        return bool(self._draft_page_regions) and relayout_needed(
+            self.tp_size,
+            self.dcp_size,
+            int(request_data.get("consumer_tp_size", self.tp_size)),
+            max(1, int(request_data.get("consumer_dcp_size", 1))),
+        )
+
+    def _draft_page_slice(
+        self, region_idx: int, request_data: dict, consumer_bpb: int, req_id: str
+    ):
+        """What the requesting consumer rank holds of a draft own-pool region."""
+        geo = self._draft_page_geometry.get(region_idx)
+        if geo is None:
+            raise RuntimeError(
+                f"req {req_id}: region {region_idx} "
+                f"({self._block_region_roles[region_idx]!r}) cannot be relaid "
+                f"out for a consumer at TP {request_data.get('consumer_tp_size')} "
+                f"DCP {request_data.get('consumer_dcp_size')}: "
+                f"{self._draft_page_unrelayable.get(region_idx, 'no geometry')}"
+            )
+        try:
+            return consumer_draft_slice(
+                geo,
+                consumer_bpb=int(consumer_bpb),
+                consumer_tp=int(request_data.get("consumer_tp_size", self.tp_size)),
+                consumer_tp_rank=int(request_data.get("consumer_tp_rank", 0)),
+                consumer_dcp=max(1, int(request_data.get("consumer_dcp_size", 1))),
+                producer_tp=self.tp_size,
+                producer_tp_rank=self.tp_rank,
+                label=f"region {region_idx} ({self._block_region_roles[region_idx]!r})",
+            )
+        except ValueError as e:
+            raise RuntimeError(f"req {req_id}: {e}") from e
+
+    def _draft_page_descriptors(
+        self,
+        region_idx: int,
+        request_data: dict,
+        src_base: int,
+        dst_base: int,
+        consumer_bpb: int,
+        src_block_ids: np.ndarray,
+        dst_block_ids: np.ndarray,
+        req_id: str,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """One draft own-pool region's RDMA descriptors for a consumer rank:
+        every token of every source block (the draft sits outside the DCP
+        group), this rank's heads of each, into `block_size * dcp`-token
+        entries. Whole blocks where the rank holds every head."""
+        cut = self._draft_page_slice(region_idx, request_data, consumer_bpb, req_id)
+        geo = self._draft_page_geometry[region_idx]
+        try:
+            return draft_page_descriptors(
+                geo, cut, src_block_ids, dst_block_ids, src_base, dst_base
+            )
+        except ValueError as e:
+            raise RuntimeError(f"req {req_id}: {e}") from e
+
     def _execute_block_transfer(
         self,
         request_data: dict,
@@ -3297,6 +3450,7 @@ class MooncakeConnector(KVConnectorBase):
                 kv_cache_ready_event,
                 engine=engine,
             )
+        draft_relayout = self._draft_relayout_needed(request_data)
         source_blocks = np.asarray(src_block_ids, dtype=np.int64)
         destination_blocks = np.asarray(dst_block_ids, dtype=np.int64)
         for region_idx in range(num_regions):
@@ -3319,6 +3473,28 @@ class MooncakeConnector(KVConnectorBase):
                 continue
             if stages_sharded_index and role == INDEX_CACHE_ROLE:
                 staged_regions.append((region_idx, dst_base, bpb))
+                continue
+            if draft_relayout and region_idx in self._draft_page_regions:
+                consumer_bpb = request_data.get("consumer_block_bpb")
+                if consumer_bpb is None:
+                    raise RuntimeError(
+                        f"req {req_id}: the consumer publishes no region byte "
+                        "widths, which relaying a draft's own-pool rows needs"
+                    )
+                if not batch.add(
+                    *self._draft_page_descriptors(
+                        region_idx,
+                        request_data,
+                        src_base,
+                        dst_base,
+                        consumer_bpb[cmap[region_idx]],
+                        source_blocks,
+                        destination_blocks,
+                        req_id,
+                    )
+                ):
+                    logger.error("[PRODUCER] block transfer failed for req %s", req_id)
+                    return False
                 continue
             if sharded_runs is None:
                 if not batch.add(
@@ -3931,10 +4107,22 @@ class MooncakeConnector(KVConnectorBase):
         )
         src_ids = np.asarray(src_block_ids, dtype=np.int64)
         dst_ids = np.asarray(dst_block_ids, dtype=np.int64)
+        draft_relayout = self._draft_relayout_needed(request_data)
         for region_idx, (src_base, bpb) in enumerate(self._block_regions):
             cidx = block_cmap[region_idx]
             dst_base = consumer_block_addrs[cidx]
-            if sharded_runs is None:
+            if draft_relayout and region_idx in self._draft_page_regions:
+                srcs, dsts, lens = self._draft_page_descriptors(
+                    region_idx,
+                    request_data,
+                    src_base,
+                    dst_base,
+                    consumer_block_bpb[cidx],
+                    src_ids,
+                    dst_ids,
+                    req_id,
+                )
+            elif sharded_runs is None:
                 srcs = src_base + src_ids * bpb
                 dsts = dst_base + dst_ids * consumer_block_bpb[cidx]
                 lens = np.full(src_ids.size, bpb, dtype=np.int64)
