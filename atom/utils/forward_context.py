@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
 import logging
+import os
 import threading
 from collections.abc import Container
 from contextlib import contextmanager
@@ -1042,13 +1043,24 @@ def get_forward_context() -> ForwardContext:
     return _forward_context
 
 
+# A/B switch for ROCm/ATOM#2725's per-pass real row counts. "0" answers None
+# everywhere, i.e. the pre-#2725 behavior: the router keeps padded rows and the
+# MoE gets no `num_local_tokens` -- which aiter's tuned inline-sort fused_moe
+# path requires (it rejects the option and falls back to default heuristics).
+# Read once at import: this is called per layer.
+_PASS_ROWS = os.environ.get("ATOM_MOE_PASS_ROWS", "1") != "0"
+
+
 def pass_scheduled_tokens_gpu(rows: int) -> torch.Tensor | None:
     """`Context.scheduled_tokens_gpu` for a consumer of `rows` rows, or None.
     Only the pass's whole rows (`running_tokens`) are counted by it; rows of
     another pass declare it (`ForwardContext.use_pass_rows`, as a decoder over
     the step's tails does), and any other subset -- a PCP shard -- gets None
     and runs every row, as the MoE sort reads the count as its row count and
-    would run past a subset's rows. None too outside an ATOM forward."""
+    would run past a subset's rows. None too outside an ATOM forward, and
+    everywhere under `ATOM_MOE_PASS_ROWS=0`."""
+    if not _PASS_ROWS:
+        return None
     context = get_forward_context().context
     if context is None or rows != context.running_tokens:
         return None
