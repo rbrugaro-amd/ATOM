@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import dataclass
 
 from atom.kv_transfer.disaggregation.types import (
     ConnectorCompletion,
@@ -44,6 +45,7 @@ from atom.kv_transfer.offload.hybrid.kimi_k3.state_tier import (
 )
 from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata
 from atom.model_engine.state_offload import (
+    StateReleaseRequest,
     state_tier_cpu_entries,
     state_tier_spans_pipeline,
 )
@@ -78,6 +80,21 @@ STATE_TOUCH_CHANNEL = "k3_state_touch"
 #: Same id: `succeeded=False` when the image was present but not refreshed
 #: (outside LocalCPU's hot cache).
 STATE_TOUCH_REFRESH_CHANNEL = "k3_state_touch_refresh"
+
+#: One verdict per `StateReleaseId` (OFFLOAD_STATE_SUPERSEDE): `succeeded` is
+#: whether this worker freed an entry. Informational -- the engine index has
+#: already dropped the hash, and the quorum is failure-dominant, so the count
+#: reads "freed on every TP shard".
+STATE_RELEASE_CHANNEL = "k3_state_release"
+
+
+@dataclass(frozen=True)
+class StateReleaseId(StateTouchId):
+    """A superseded image to free, riding `metadata.state_touches` beside the
+    touches (same transport, same `has_pending_work` field, no new metadata
+    attribute or shell forwarder). A subclass so every existing
+    `isinstance(x, StateTouchId)` path still transports it; the worker tells
+    the two apart with `isinstance(x, StateReleaseId)`."""
 
 #: The connector's standalone stall clock, used only when reclamation is
 #: disabled (`LMCACHE_EC_PIN_TIMEOUT_SEC <= 0`) so there is no abandon window to
@@ -135,6 +152,9 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         self._store_failed_no_tier: set[StateStoreOperationId] = set()
         # Touch verdicts since the last `get_finished`.
         self._touch_verdicts: dict[StateTouchId, TouchResult] = {}
+        # Release verdicts (OFFLOAD_STATE_SUPERSEDE) since the last `get_finished`.
+        self._release_verdicts: dict[StateReleaseId, bool] = {}
+        self._warned_release_failure = False
         # Only the first touch whose codec call raised is logged.
         self._warned_touch_failure = False
 
@@ -337,9 +357,32 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             return
         tier = self._state_tier
         if tier is None:
-            self._touch_verdicts.update(dict.fromkeys(touches, TouchResult.GONE))
+            for touch_id in touches:
+                if isinstance(touch_id, StateReleaseId):
+                    self._release_verdicts[touch_id] = False
+                else:
+                    self._touch_verdicts[touch_id] = TouchResult.GONE
             return
         for touch_id in touches:
+            if isinstance(touch_id, StateReleaseId):
+                # A superseded image: free it. Inline like a touch -- a
+                # remove is a dict pop plus a free, and must not queue behind
+                # an image-sized store.
+                try:
+                    freed = bool(tier.codec.release(touch_id.prefix_hash))
+                except Exception:
+                    freed = False
+                    if not self._warned_release_failure:
+                        self._warned_release_failure = True
+                        logger.warning(
+                            "kimi_k3 offload: release of superseded state hash "
+                            "%d failed; the image stays until LMCache's LRU "
+                            "turns it over",
+                            touch_id.prefix_hash,
+                            exc_info=True,
+                        )
+                self._release_verdicts[touch_id] = freed
+                continue
             try:
                 result = tier.codec.touch(touch_id.prefix_hash)
             except Exception:
@@ -649,7 +692,13 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
 
     def _emit_touch_verdicts(self, out) -> None:
         """Two completions per touch since the last call: still resident, and
-        refreshed (GONE counts as refreshed: nothing was left unrefreshed)."""
+        refreshed (GONE counts as refreshed: nothing was left unrefreshed).
+        Plus one per release: whether this worker freed an entry."""
+        for release_id, freed in self._release_verdicts.items():
+            out.connector_completions.add(
+                ConnectorCompletion(STATE_RELEASE_CHANNEL, release_id, freed)
+            )
+        self._release_verdicts = {}
         for touch_id, result in self._touch_verdicts.items():
             out.connector_completions.add(
                 ConnectorCompletion(
@@ -730,6 +779,10 @@ class KimiK3StateScheduling(StateOffloadFace):
         self._touch_generation = 0
         self._state_touch_verdicts: dict[int, bool] = {}
         self._state_touches_unrefreshed = 0
+        # OFFLOAD_STATE_SUPERSEDE: releases the worker freed on every shard /
+        # found already gone on some shard.
+        self._state_releases_freed = 0
+        self._state_releases_missed = 0
         # A finished request whose save is queued keeps its blocks pinned
         # (`should_defer_free`), so the queue depth is also how much of the pool
         # a slow backend can hold. Same knob and default the DSV4 layout bounds
@@ -774,11 +827,21 @@ class KimiK3StateScheduling(StateOffloadFace):
         return True
 
     def enqueue_state_touches(self, hashes) -> bool:
-        """Queue touches for the next metadata, each under its own generation."""
+        """Queue touches for the next metadata, each under its own generation.
+
+        A `StateReleaseRequest` (OFFLOAD_STATE_SUPERSEDE) among them is queued
+        as a `StateReleaseId`: same list, same generation counter, freed by
+        the worker instead of refreshed.
+        """
         for h in hashes:
-            self._pending_state_touches.append(
-                StateTouchId(int(h), self._touch_generation)
-            )
+            if isinstance(h, StateReleaseRequest):
+                self._pending_state_touches.append(
+                    StateReleaseId(int(h.prefix_hash), self._touch_generation)
+                )
+            else:
+                self._pending_state_touches.append(
+                    StateTouchId(int(h), self._touch_generation)
+                )
             self._touch_generation += 1
         return True
 
@@ -793,6 +856,8 @@ class KimiK3StateScheduling(StateOffloadFace):
         return {
             **super().get_statistics(),
             "state_touches_unrefreshed": self._state_touches_unrefreshed,
+            "state_releases_freed": self._state_releases_freed,
+            "state_releases_missed": self._state_releases_missed,
         }
 
     def build_connector_meta(self) -> LMCacheOffloadMetadata:
@@ -1029,6 +1094,13 @@ class KimiK3StateScheduling(StateOffloadFace):
         if completion.channel == STATE_TOUCH_REFRESH_CHANNEL:
             if not completion.succeeded:
                 self._state_touches_unrefreshed += 1
+            return None
+        if completion.channel == STATE_RELEASE_CHANNEL:
+            # Informational: the index dropped the hash before asking.
+            if completion.succeeded:
+                self._state_releases_freed += 1
+            else:
+                self._state_releases_missed += 1
             return None
         if completion.channel == STATE_LOAD_DISPOSITION_CHANNEL:
             # Finding #6: a state load whose bytes survived a failed pair. Record

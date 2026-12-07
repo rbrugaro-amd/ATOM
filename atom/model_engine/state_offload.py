@@ -32,6 +32,44 @@ _TIER_VERIFIED_MAX_S = 60.0
 #: A hash voted on every scheduling pass is touched at most this often.
 _TIER_TOUCH_INTERVAL_S = 0.5
 
+#: Filed-but-not-yet-stored lineage entries kept (`note_filed` ->
+#: `note_stored`). A store lands seconds after its filing, and the nomination
+#: backlog is itself capped, so this only bounds entries whose checkpoint was
+#: dropped before it stored.
+_LINEAGE_CAP = 1 << 16
+
+
+def state_supersede_mode() -> int:
+    """`OFFLOAD_STATE_SUPERSEDE` (default 0, off).
+
+    0: the CPU state tier is a plain LRU over every image ever stored.
+    1: when a request's new image lands, the image the request RESUMED from
+       (its previous turn) is released from the CPU tier and dropped from
+       the index, under `StateOffloadIndex._may_supersede`'s rule.
+    2: as 1, plus the request's own earlier non-grid images (prompt-end
+       anchor superseded by its decode keep, and so on).
+    """
+    try:
+        return max(0, int(os.environ.get("OFFLOAD_STATE_SUPERSEDE", "0") or 0))
+    except ValueError:
+        return 0
+
+
+@dataclass(frozen=True)
+class StateReleaseRequest:
+    """Ask the worker tier to free one image. Rides `enqueue_state_touches`
+    beside the plain hashes so no new connector/shell forwarder is needed; an
+    impl that only knows touches does `int(h)` and merely touches it, which
+    is harmless (the index has already dropped the hash)."""
+
+    prefix_hash: int
+
+    def __int__(self) -> int:
+        return int(self.prefix_hash)
+
+    def __index__(self) -> int:
+        return int(self.prefix_hash)
+
 
 class StateOffloadIndex:
     """What is believed to be in LMCache, and what is being fetched back.
@@ -125,6 +163,68 @@ class StateOffloadIndex:
         self.touch_misses = 0
         self.loads_deferred_for_verify = 0
         self.verify_holds_expired = 0
+        # ---- supersede (OFFLOAD_STATE_SUPERSEDE) --------------------------
+        # Every turn stores one image but only a conversation's LATEST image
+        # is ever loaded again, so under plain LRU the dead old-turn images
+        # are what fills the tier and a live conversation loses its image once
+        # its turn gap exceeds cap / store rate. With the mode on, a new image
+        # releases the image(s) it supersedes instead.
+        self.supersede_mode = state_supersede_mode()
+        # req_id -> hash the request resumed from (HBM restore or tier load).
+        self._resumed_from: dict = {}
+        # hash -> (number of distinct requests that resumed from it since it
+        # was indexed, the one request when that number is 1). The sharing
+        # guard: an image two requests resumed from is a shared prefix
+        # (branch, regenerate, shared system prompt) and is never superseded.
+        # Bounded (`_refs_cap`): HBM-only hashes are resumed from too and
+        # never reach `forget`, so without a cap this grew one entry per
+        # distinct resumed hash for the life of the server.
+        self._resume_refs: OrderedDict[int, tuple[int, object]] = OrderedDict()
+        self._refs_cap = max(_LINEAGE_CAP, 4 * self._hash_cap)
+        # filed non-grid hash -> (owner req_id, the resume edge the owner had
+        # at filing). Survives the store (bounded): a request that is
+        # preempted and re-admitted resumes from its OWN image, and in mode 1
+        # that must inherit the edge rather than become a within-request
+        # chain (which is mode 2's contract, not mode 1's).
+        self._filed_by: OrderedDict[int, tuple[object, int | None]] = OrderedDict()
+        # req_id -> this request's last filed non-grid hash (mode 2 chain).
+        self._last_filed: dict = {}
+        # filed hash -> (req_id, predecessor hashes); consumed at
+        # `note_stored`. Bounded by `_LINEAGE_CAP`.
+        self._lineage: OrderedDict[int, tuple[object, tuple[int, ...]]] = OrderedDict()
+        # Non-grid hashes filed and not yet reported stored (bounded).
+        self._filed_pending: OrderedDict[int, None] = OrderedDict()
+        # Hashes filed as ladder (grid) rungs: shared-prefix territory by
+        # construction (the same rung is reached by every prompt sharing the
+        # prefix), never a supersede target.
+        self._grid_hashes: OrderedDict[int, None] = OrderedDict()
+        # predecessor -> (successor, req) whose supersede waited for the
+        # predecessor's own store report (mode 2: two images of one request
+        # can be in flight together and report out of order).
+        self._supersede_on_store: OrderedDict[int, tuple[int, object]] = OrderedDict()
+        # Releases to hand the worker on the next `publish_touches`. A dict
+        # (insertion ordered) so a re-store of the same hash before publish
+        # can withdraw it: freeing bytes the index has just re-advertised
+        # would turn the next load into a miss.
+        self._release_wanted: dict[int, None] = {}
+        self._warned_no_release_carrier = False
+        self.superseded = 0
+        self.supersede_skipped_shared = 0
+        self.supersede_skipped_grid = 0
+        self.supersede_skipped_busy = 0
+        self.supersede_withdrawn = 0
+        self.releases_published = 0
+        if self.supersede_mode:
+            logger.info(
+                "state offload: OFFLOAD_STATE_SUPERSEDE=%d -- a request's new "
+                "CPU state image releases the image it resumed from%s "
+                "(rule: predecessor not a grid rung, not loading/voted, and "
+                "resumed from by no request other than the one storing).",
+                self.supersede_mode,
+                " and the request's own earlier non-grid images"
+                if self.supersede_mode >= 2
+                else "",
+            )
 
     # ------------------------------- stores -------------------------------- #
     def note_stored(self, h: int) -> None:
@@ -145,13 +245,23 @@ class StateOffloadIndex:
             old, _ = self._hash_lru.popitem(last=False)
             self.hashes.discard(old)
             self._drop_touch_state(old)
+            self._resume_refs.pop(old, None)
             self.hashes_evicted += 1
+        if self.supersede_mode:
+            if h in self._release_wanted:
+                del self._release_wanted[h]
+                # Superseded, then stored again before the release went out
+                # (a second conversation over the same prefix, or the same
+                # trajectory replayed). The bytes are wanted after all.
+                self.supersede_withdrawn += 1
+            self._supersede_predecessors(h)
 
     def forget(self, h: int) -> None:
         """Drop a hash whose load failed, so the next request does not retry."""
         self.hashes.discard(h)
         self._hash_lru.pop(h, None)
         self._drop_touch_state(h)
+        self._resume_refs.pop(h, None)
 
     def _drop_touch_state(self, h: int) -> None:
         self._touch_wanted.discard(h)
@@ -228,6 +338,8 @@ class StateOffloadIndex:
         """Hand this pass's touches to `connector`. One that will not carry
         them turns the refresh off for good, so no admission waits out
         `defer_s` for a verdict that never comes."""
+        if self.supersede_mode:
+            self._publish_releases(connector)
         if not self.refresh_hits:
             return
         hashes = self.take_touches()
@@ -313,6 +425,8 @@ class StateOffloadIndex:
             return False
         self.pending_loads[req_id] = int(h)
         self.loads_attempted += 1
+        if self.supersede_mode:
+            self.note_resumed(req_id, h)
         return True
 
     def complete_load(self, req_id) -> None:
@@ -342,6 +456,8 @@ class StateOffloadIndex:
             return
         self.loads_failed += 1
         self.forget(h)
+        if self._resumed_from.get(req_id) == h:
+            del self._resumed_from[req_id]
 
     def abandon_load(self, req_id) -> None:
         """The request went away before its bytes did. Neither outcome.
@@ -349,7 +465,188 @@ class StateOffloadIndex:
         Not `fail_load`: an abort says nothing about the bytes, and forgetting
         a loadable hash sends the next request back to a full recompute.
         """
-        self.pending_loads.pop(req_id, None)
+        h = self.pending_loads.pop(req_id, None)
+        if h is not None and self._resumed_from.get(req_id) == h:
+            # Nothing was restored; a later filing by this request must not
+            # claim `h` as the image it continues from.
+            del self._resumed_from[req_id]
+
+    # ------------------------------ supersede ------------------------------ #
+    def note_resumed(self, req_id, h: int) -> None:
+        """`req_id` continues from `h`'s image (an HBM restore or a tier load).
+
+        Called by `BlockManager` at admission, for HBM restores explicitly and
+        for tier loads via `request_load`. Records the resume edge the next
+        filing by `req_id` is the successor of, and counts `h`'s distinct
+        resumers for the sharing guard.
+        """
+        if not self.supersede_mode or h == -1:
+            return
+        h = int(h)
+        owner = self._filed_by.get(h)
+        if owner is not None and owner[0] == req_id and self.supersede_mode < 2:
+            # Re-admitted (preempt / requeue) onto its own earlier image. In
+            # mode 1 the resume edge is the PREVIOUS TURN's image, not this
+            # one: inherit the edge the image was filed with (its owner's
+            # `_resumed_from` at the time), so the request's later images
+            # still release the previous turn and never release this one.
+            if owner[1] is not None:
+                self._resumed_from[req_id] = owner[1]
+            else:
+                self._resumed_from.pop(req_id, None)
+            return
+        self._resumed_from[req_id] = h
+        self._last_filed.pop(req_id, None)
+        count, who = self._resume_refs.get(h, (0, None))
+        if count == 0:
+            self._resume_refs[h] = (1, req_id)
+            while len(self._resume_refs) > self._refs_cap:
+                self._resume_refs.popitem(last=False)
+        elif count == 1 and who == req_id:
+            # A re-admission (preempt / requeue) of the same request.
+            return
+        else:
+            self._resume_refs[h] = (count + 1, None)
+
+    def note_filed(self, req_id, h: int, *, grid: bool = False) -> None:
+        """`req_id` filed a checkpoint under `h`; when its store lands, the
+        hashes it supersedes are released. `grid` marks a ladder rung, which
+        is itself never a supersede target and starts no chain."""
+        if not self.supersede_mode:
+            return
+        h = int(h)
+        if grid:
+            self._grid_hashes[h] = None
+            # At least as many as the index can hold: a rung's protection
+            # must outlive its index entry, or an old shared rung becomes a
+            # target once enough newer rungs were filed.
+            while len(self._grid_hashes) > max(_LINEAGE_CAP, self._hash_cap):
+                self._grid_hashes.popitem(last=False)
+            return
+        self._filed_pending.pop(h, None)
+        self._filed_pending[h] = None
+        while len(self._filed_pending) > _LINEAGE_CAP:
+            self._filed_pending.popitem(last=False)
+        preds = []
+        resumed = self._resumed_from.get(req_id)
+        if resumed == h:
+            resumed = None
+        self._filed_by.pop(h, None)
+        self._filed_by[h] = (req_id, resumed)
+        while len(self._filed_by) > self._refs_cap:
+            self._filed_by.popitem(last=False)
+        if resumed is not None:
+            preds.append(resumed)
+        if self.supersede_mode >= 2:
+            prev = self._last_filed.get(req_id)
+            if prev is not None and prev != h and prev not in preds:
+                preds.append(prev)
+            self._last_filed[req_id] = h
+        if not preds:
+            return
+        self._lineage.pop(h, None)
+        self._lineage[h] = (req_id, tuple(preds))
+        while len(self._lineage) > _LINEAGE_CAP:
+            self._lineage.popitem(last=False)
+
+    def forget_request(self, req_id) -> None:
+        """`req_id` is gone (deallocate); its resume edge dies with it. Filed
+        lineage stays: a store lands after its owner has finished."""
+        self._resumed_from.pop(req_id, None)
+        self._last_filed.pop(req_id, None)
+
+    def _may_supersede(self, pred: int, req_id) -> bool:
+        """The rule. `pred` may be released on behalf of `req_id`'s newer
+        image iff:
+          * it is indexed here (we only release what we advertise), and
+          * it was not filed as a grid rung (shared-prefix ladder), and
+          * no load of it is in flight and no admission voted for it this
+            pass (`_touch_wanted` / a held admission), and
+          * every request that resumed from it since it was indexed is
+            `req_id` itself (zero resumers for a same-request chain
+            predecessor, one -- `req_id` -- for the resume edge). Two
+            resumers means a branch, a regenerate or a shared system prompt,
+            and the image stays until plain LRU.
+        """
+        if pred not in self.hashes:
+            return False
+        if pred in self._grid_hashes:
+            self.supersede_skipped_grid += 1
+            return False
+        if (
+            pred in self._touch_wanted
+            or pred in self._hold_started_at
+            or pred in self.pending_loads.values()
+        ):
+            self.supersede_skipped_busy += 1
+            return False
+        count, who = self._resume_refs.get(pred, (0, None))
+        if count == 0 or (count == 1 and who == req_id):
+            return True
+        self.supersede_skipped_shared += 1
+        return False
+
+    def _supersede_predecessors(self, h: int) -> None:
+        self._filed_pending.pop(h, None)
+        entry = self._lineage.pop(h, None)
+        if entry is not None:
+            req_id, preds = entry
+            for pred in preds:
+                if pred == h:
+                    continue
+                if pred not in self.hashes and pred in self._filed_pending:
+                    # Filed, not yet reported (mode 2: two images of one
+                    # request in flight together). Settle when it lands.
+                    self._supersede_on_store[pred] = (h, req_id)
+                    while len(self._supersede_on_store) > _LINEAGE_CAP:
+                        self._supersede_on_store.popitem(last=False)
+                    continue
+                if self._may_supersede(pred, req_id):
+                    self._release(pred)
+        late = self._supersede_on_store.pop(h, None)
+        if late is not None:
+            succ, req_id = late
+            if succ in self.hashes and self._may_supersede(h, req_id):
+                self._release(h)
+
+    def _release(self, h: int) -> None:
+        """Drop `h` here and ask the worker to free its bytes."""
+        self.forget(h)
+        self._lineage.pop(h, None)
+        self._filed_pending.pop(h, None)
+        self._supersede_on_store.pop(h, None)
+        self._release_wanted[h] = None
+        self.superseded += 1
+
+    def take_releases(self) -> list[int]:
+        out = list(self._release_wanted)
+        self._release_wanted = {}
+        return out
+
+    def _publish_releases(self, connector) -> None:
+        """Hand superseded hashes to the worker through the touch carrier.
+
+        Index-only when nothing carries them: the hash is already out of the
+        index, so it is never offered for a load again, but its bytes then
+        stay in LMCache until its own LRU turns them over.
+        """
+        if not self._release_wanted:
+            return
+        releases = self.take_releases()
+        enqueue = getattr(connector, "enqueue_state_touches", None)
+        if enqueue is not None and enqueue(
+            [StateReleaseRequest(int(h)) for h in releases]
+        ):
+            self.releases_published += len(releases)
+            return
+        if not self._warned_no_release_carrier:
+            self._warned_no_release_carrier = True
+            logger.warning(
+                "state offload: %s carries no state touches, so superseded "
+                "images are dropped from the index only; their bytes stay in "
+                "LMCache until its own LRU turns them over.",
+                type(connector).__name__,
+            )
 
     def stats(self) -> dict[str, int]:
         """Counters for the periodic `state checkpoints:` line.
@@ -390,6 +687,20 @@ class StateOffloadIndex:
             "touch_misses": self.touch_misses,
             "loads_deferred_for_verify": self.loads_deferred_for_verify,
             "verify_holds_expired": self.verify_holds_expired,
+            # OFFLOAD_STATE_SUPERSEDE. `superseded`: predecessor images
+            # dropped from the index because a newer image of the same
+            # request chain landed (`releases_published` of them were also
+            # handed to the worker to free). The `skipped_*` are predecessors
+            # kept: a grid rung, a hash being loaded/voted this pass, or one
+            # another request also resumed from (shared prefix).
+            "superseded": self.superseded,
+            "supersede_skipped_shared": self.supersede_skipped_shared,
+            "supersede_skipped_grid": self.supersede_skipped_grid,
+            "supersede_skipped_busy": self.supersede_skipped_busy,
+            # Superseded, then stored again before the release was published
+            # (the release was withdrawn; the image is live again).
+            "supersede_withdrawn": self.supersede_withdrawn,
+            "releases_published": self.releases_published,
         }
 
 
