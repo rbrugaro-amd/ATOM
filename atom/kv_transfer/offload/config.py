@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass
 from math import isfinite
@@ -567,15 +568,94 @@ def validate_lmcache_lookup_scope(cfg: Any, world_size: int) -> None:
         )
 
 
+def _pool_scale_mode() -> str:
+    """``ATOM_OFFLOAD_POOL_SCALE``: ``layers`` (default, the historical split
+    by layer count) or ``bytes`` (split by paged KV bytes per token per stage,
+    so every stage holds the same number of tokens)."""
+    mode = os.getenv("ATOM_OFFLOAD_POOL_SCALE", "").strip().lower() or "layers"
+    if mode not in ("layers", "bytes"):
+        raise ValueError(
+            f"ATOM_OFFLOAD_POOL_SCALE must be 'layers' or 'bytes', got {mode!r}"
+        )
+    return mode
+
+
+def _pool_stage_weights_env(pp_size: int) -> list[float] | None:
+    """``ATOM_OFFLOAD_POOL_STAGE_WEIGHTS="w0,...,w{pp-1}"``: explicit per-stage
+    paged-bytes-per-token weights (any unit; e.g. 1 per MLA-shaped KV layer,
+    0 for a linear-attention layer). None when unset."""
+    text = os.getenv("ATOM_OFFLOAD_POOL_STAGE_WEIGHTS", "").strip()
+    if not text:
+        return None
+    try:
+        weights = [float(w) for w in text.split(",")]
+    except ValueError as exc:
+        raise ValueError(
+            f"ATOM_OFFLOAD_POOL_STAGE_WEIGHTS must be comma-separated numbers, got {text!r}"
+        ) from exc
+    if len(weights) != pp_size or any(w < 0 for w in weights) or sum(weights) <= 0:
+        raise ValueError(
+            f"ATOM_OFFLOAD_POOL_STAGE_WEIGHTS needs {pp_size} non-negative values "
+            f"with a positive sum, got {text!r}"
+        )
+    return weights
+
+
+def stage_paged_bytes_per_token(config, partitions) -> list[int]:
+    """Paged KV bytes per token each PP stage stores: its full-attention
+    layers' KV (linear-attention layers page nothing) plus, on the last stage,
+    the drafter's KV layers. The same estimate `pp_partition` picks the
+    kv_balanced split from. Raises when the config cannot say."""
+    from atom.models.pp_partition import (
+        _draft_kv_layers,
+        _kv_bytes_per_token,
+        _layer_kinds,
+        _text_config,
+    )
+
+    text = _text_config(config.hf_config)
+    num_layers = int(config.hf_config.num_hidden_layers)
+    tp = max(1, int(getattr(config, "tensor_parallel_size", 1) or 1))
+    kinds = _layer_kinds(text, num_layers)
+    kv = _kv_bytes_per_token(text, config.kv_cache_dtype, tp)
+    per_layer = [kv if full else 0 for full in kinds]
+    out, lo = [], 0
+    for n in partitions:
+        out.append(sum(per_layer[lo : lo + n]))
+        lo += n
+    spec = getattr(config, "speculative_config", None)
+    draft_hf = getattr(spec, "draft_model_hf_config", None) if spec else None
+    if draft_hf is not None:
+        draft_dtype = getattr(spec, "draft_kv_dtype", None) or config.kv_cache_dtype
+        out[-1] += _draft_kv_layers(spec) * _kv_bytes_per_token(
+            _text_config(draft_hf), draft_dtype, tp
+        )
+    return out
+
+
 def scale_cpu_size_for_pp(cfg, config) -> None:
-    """Split the CPU offload budget across PP stages by layer count.
+    """Split the CPU offload budget across PP stages.
 
-    Give each stage a share proportional to its bound layer count so all
-    stages reach the same token horizon. Loads are all-or-nothing across
-    stages, so unequal horizons waste the longer stage's extra capacity.
+    Loads are all-or-nothing across stages, so every stage should reach the
+    same token horizon; the stage with the fewest tokens caps the tier and,
+    under load, evicts the shared prompt heads the other stages still hold.
 
-    The last PP stage binds the draft KV layer (spec decode), so its
-    layer count is one more than its target-model slice.
+    ``ATOM_OFFLOAD_POOL_SCALE=layers`` (default): a share proportional to the
+    stage's bound layer count (the last stage counts the draft layer once).
+    Equal horizons only when every layer pages the same bytes per token.
+
+    ``ATOM_OFFLOAD_POOL_SCALE=bytes``: a share proportional to the paged KV
+    bytes per token the stage stores (`stage_paged_bytes_per_token`: full-
+    attention layers' KV, 0 for linear attention, plus the drafter's layers on
+    the last stage), so every stage holds the same number of tokens. Kimi-K3
+    PP8 + DSpark: the last stage pages 3 MLA + 5 draft layers (8 units) against
+    3 on the others, so by layers it had 1/2.67 of their tokens.
+    ``ATOM_OFFLOAD_POOL_STAGE_WEIGHTS="w0,...,w{pp-1}"`` replaces the estimate
+    when set; if neither is available the layers split is kept.
+
+    Either way the total across stages is ``LMCACHE_MAX_LOCAL_CPU_SIZE`` times
+    the PP size, unchanged. LMCache still clamps each stage to the RAM that is
+    available when it allocates.
     """
     pp_size = int(getattr(config, "pipeline_parallel_size", 1) or 1)
     if pp_size <= 1:
@@ -585,7 +665,7 @@ def scale_cpu_size_for_pp(cfg, config) -> None:
     if configured <= 0:
         return
 
-    from atom.models.utils import get_pp_indices
+    from atom.models.utils import pp_layer_partition
 
     num_hidden_layers = int(config.hf_config.num_hidden_layers)
     pp_rank = int(
@@ -595,8 +675,8 @@ def scale_cpu_size_for_pp(cfg, config) -> None:
             0,
         )
     )
-    start, end = get_pp_indices(num_hidden_layers, pp_rank, pp_size)
-    local_layers = end - start
+    partitions = [int(n) for n in pp_layer_partition(num_hidden_layers, pp_size)]
+    local_layers = partitions[pp_rank]
 
     spec = getattr(config, "speculative_config", None)
     draft_layers = 0
@@ -610,21 +690,62 @@ def scale_cpu_size_for_pp(cfg, config) -> None:
     if local_layers <= 0 or total_layers <= 0:
         return
 
-    scaled = configured * pp_size * local_layers / total_layers
+    total_budget = configured * pp_size
+    mode = _pool_scale_mode()
+    # Per-stage paged bytes per token: the horizon each share implies.
+    stage_bytes: list[float] | None = None
+    try:
+        stage_bytes = [float(b) for b in stage_paged_bytes_per_token(config, partitions)]
+    except Exception as exc:  # noqa: BLE001 - an estimate; logged, never fatal
+        logger.info("LMCache CPU budget: per-stage paged bytes unknown (%s)", exc)
+    weights = _pool_stage_weights_env(pp_size)
+
+    if mode == "bytes":
+        basis = weights if weights is not None else stage_bytes
+        if basis is None or sum(basis) <= 0 or basis[pp_rank] < 0:
+            logger.warning(
+                "ATOM_OFFLOAD_POOL_SCALE=bytes: the per-stage paged bytes per "
+                "token are not derivable from the config and "
+                "ATOM_OFFLOAD_POOL_STAGE_WEIGHTS is unset; splitting by layers"
+            )
+            mode = "layers"
+        else:
+            shares = [total_budget * b / sum(basis) for b in basis]
+            how = "weights" if weights is not None else "config"
+    if mode == "layers":
+        counts = list(partitions)
+        counts[-1] += draft_layers
+        shares = [total_budget * n / total_layers for n in counts]
+        how = f"{local_layers}/{total_layers} layers"
+    scaled = shares[pp_rank]
+
+    def _tokens(gib: float, bpt: float | None) -> str:
+        if not bpt or bpt <= 0:
+            return "n/a"
+        return f"{gib * (1 << 30) / bpt / 1e6:.1f}M"
+
+    # Horizons only from real bytes: the weights env is unit-less.
+    horizon = stage_bytes
     try:
         cfg.max_local_cpu_size = scaled
     except AttributeError:
         return
     logger.info(
-        "LMCache CPU budget for PP stage %d/%d: %.2fGB -> %.2fGB "
-        "(%d/%d layers; total across stages unchanged at %.2fGB)",
+        "LMCache CPU budget for PP stage %d/%d (ATOM_OFFLOAD_POOL_SCALE=%s, %s): "
+        "%.2fGiB -> %.2fGiB; per stage GiB [%s], implied tokens [%s]; "
+        "total across stages unchanged at %.2fGiB",
         pp_rank,
         pp_size,
+        mode,
+        how,
         configured,
         scaled,
-        local_layers,
-        total_layers,
-        configured * pp_size,
+        ", ".join(f"{s:.2f}" for s in shares),
+        ", ".join(
+            _tokens(s, horizon[i] if horizon is not None else None)
+            for i, s in enumerate(shares)
+        ),
+        total_budget,
     )
 
 
