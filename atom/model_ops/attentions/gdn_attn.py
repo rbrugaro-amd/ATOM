@@ -1591,7 +1591,11 @@ class GDNStateMixin(PoolRowsMixin):
         num_bonus = np.asarray(num_bonus, dtype=np.int32)
         host = np.ones(self.num_accepted_tokens.shape, dtype=np.int32)
         host[: num_bonus.shape[0]] = num_bonus + 1
-        self.num_accepted_tokens.copy_(torch.from_numpy(host), non_blocking=True)
+        # Blocking: with non_blocking=True (#2590) Kimi-K3 DSpark acceptance
+        # collapses ~20 min into a C128 run (3.0 -> 1.5 toks/fwd), i.e. the
+        # pageable source is read after it is gone or rewritten. One blocking
+        # copy still replaces the per-request ones #2590 removed.
+        self.num_accepted_tokens.copy_(torch.from_numpy(host), non_blocking=False)
 
     def prepare_gdn_metadata(
         self,
