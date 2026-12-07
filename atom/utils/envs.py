@@ -627,6 +627,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # back to KV cache, and the MXFP4 GEMM + fused routed norm/quant. Only
     # applies when the checkpoint's scheme for those layers is MXFP4 per_1x32.
     "ATOM_K3_ROUTED_MXFP4": lambda: _flag_env("ATOM_K3_ROUTED_MXFP4"),
+    # Kimi-K3 state-tier store: gather a checkpoint image from raw PAGE-unit
+    # addresses (`PageUnitGeometryMixin.page_unit_segments`) instead of one
+    # tensor view per (unit, MLA row). Same bytes in the same order
+    # (`tests/test_k3_state_page_unit_segments.py`); the view path allocated
+    # ~475 tensors under the store thread's GIL per store. Opt-in here (the
+    # RadixArk series defaulted it on): unset keeps the view path the nightly
+    # and its P/D overlays run, so the PP per-stage checkpoint store (#3594)
+    # is never gathered by a path that was not validated on it. 1 enables.
+    "ATOM_K3_STATE_SEGMENTS": lambda: _flag_env("ATOM_K3_STATE_SEGMENTS", "0"),
     # How the GDN/KDA `num_accepted_tokens` row (num_bonus + 1 per request, 1
     # elsewhere) reaches the GPU each spec-decode step. Three states, kept as
     # the raw string. Unset (or any other value): one blocking whole-row copy,
@@ -1051,6 +1060,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_GC_FREEZE": lambda: os.getenv("ATOM_GC_FREEZE", "1") == "1",
     # Log every garbage collection: generation, duration, objects reclaimed.
     "ATOM_GC_DEBUG": lambda: os.getenv("ATOM_GC_DEBUG", "0") == "1",
+    # Log only collections that pause longer than this many ms (generation,
+    # duration, the thread that triggered it). Unset/empty/<= 0 = off. Cheap,
+    # unlike ATOM_GC_DEBUG: one clock read per pass, no tracked-object count.
+    # See maybe_attach_gc_pause_logger in atom/utils/gc_utils.py.
+    "ATOM_GC_PAUSE_LOG_MS": lambda: os.getenv("ATOM_GC_PAUSE_LOG_MS", ""),
     # "t0,t1,t2" for gc.set_threshold(); empty keeps CPython's default.
     # Thresholds are per-interpreter, but this is one variable, read by every
     # process that serves -- and only the frontend was measured to reclaim
