@@ -77,12 +77,14 @@ class PPAuxRelay:
     def build(cls, config, target_model) -> "PPAuxRelay | None":
         """This stage's armed relay, or None when no tap crosses a PP boundary.
 
-        Every stage takes the drafter class's config-only spec, so all agree on
-        the columns; a draft with its own contract refuses PP when it arms.
+        Every stage takes the drafter class's ``pp_aux_capture_spec`` (config +
+        target model, no draft instance), so all agree on the columns AND the
+        extract; the last stage's drafter arms from the same method. A draft
+        whose contract needs its instance refuses PP there.
         """
         if get_pp_group().world_size <= 1 or config.speculative_config is None:
             return None
-        spec = drafter_class(config).aux_capture_spec(config)
+        spec = drafter_class(config).pp_aux_capture_spec(config, target_model)
         if spec is None:
             return None
         relay = cls(spec, target_model)
