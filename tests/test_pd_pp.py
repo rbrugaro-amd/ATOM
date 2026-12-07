@@ -186,12 +186,13 @@ def test_build_req_meta_defaults_pp_size_one():
     assert meta.remote_pp_size == 1
 
 
-def test_producer_advertises_remote_pp_size():
+@pytest.mark.parametrize("pp_size", [1, 4])
+def test_producer_advertises_remote_pp_size(pp_size):
     mc = pytest.importorskip(
         "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
     )
     sched = object.__new__(mc.MooncakeConnectorScheduler)
-    sched.pp_size = 4
+    sched.pp_size = pp_size
     sched.tp_size = 1
     sched.hash_block_size = 64
     sched.block_size = 64
@@ -214,7 +215,10 @@ def test_producer_advertises_remote_pp_size():
         kv_transfer_params_output=None,
     )
     mc.MooncakeConnectorScheduler.request_finished(sched, seq)
-    assert seq.kv_transfer_params_output["remote_pp_size"] == 4
+    assert seq.kv_transfer_params_output["remote_pp_size"] == pp_size
+    # One TP producer writes the whole state from its final slot; PP stages
+    # serve pre-sliced page tables, so PP keeps the full transfer.
+    assert seq.kv_transfer_params_output[mc.STATE_IN_SLOTS_PARAM] is (pp_size == 1)
     assert seq.kv_transfer_params_output["hash_block_size"] == 64
     assert seq.kv_transfer_params_output["block_size"] == 64
     assert seq.kv_transfer_params_output["dcp_size"] == 1
@@ -453,6 +457,28 @@ def test_per_request_state_keeps_the_dcp_block_ratio_on_a_full_transfer():
 
     assert seq.kv_transfer_params["num_computed_blocks"] == 0
     assert seq.kv_transfer_params["src_block_skip_factor"] == 4
+
+
+@pytest.mark.parametrize("whole_state, expected", [(True, 2), (False, 0)])
+def test_per_request_state_is_incremental_only_when_it_arrives_whole(
+    whole_state, expected
+):
+    # Kimi-K3 TP8/DCP8 -> TP8/DCP8. The KDA state rides the SLOT transfer, so
+    # when the producer says it is whole the cached PAGE prefix is skipped.
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    sched = _mooncake_consumer_scheduler(mc, block_size=16, dcp_size=4)
+    seq = _remote_prefill_seq(remote_hash_block_size=64)
+    seq.kv_transfer_params["block_size"] = 16
+    seq.kv_transfer_params["dcp_size"] = 4
+    seq.kv_transfer_params[mc.STATE_IN_SLOTS_PARAM] = whole_state
+    seq.has_per_req_cache = True
+
+    sched.update_state_after_alloc(seq)
+
+    assert seq.kv_transfer_params["num_computed_blocks"] == expected
+    assert seq.kv_transfer_params["src_block_skip_factor"] == 1
 
 
 def test_mismatched_producer_block_size_disables_incremental_transfer():

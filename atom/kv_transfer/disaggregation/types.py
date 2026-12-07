@@ -216,6 +216,13 @@ class ConnectorCompletion:
 # token-contiguous, while producer preshuffled DSA index bytes require staging.
 MLA_KV_ROLE = "mla.kv"
 INDEX_CACHE_ROLE = "dsa.index_cache"
+# kv_transfer_params key a producer sets when its SLOT transfer carries the
+# request's whole per-request state (recurrent state, compressor state, SWA
+# ring) as of the prompt end. A consumer may then reuse its own cached prefix
+# blocks for such a request and receive only the PAGE delta: no checkpoint has
+# to sit at the reused boundary, because the state arrives whole. Absent
+# (older producers, PP-prefill or chunked transfers) means a full transfer.
+STATE_IN_SLOTS_PARAM = "state_in_slots"
 # FP4 splits the DSv4 CSA indexer into two PAGE regions -- packed data and
 # e8m0 scales -- whose roles share this prefix. The names themselves are minted
 # by DeepseekV4AttentionMetadataBuilder._indexer_page_pools; a transport only
