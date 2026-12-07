@@ -690,3 +690,13 @@ def test_the_ring_follows_mooncake_pd_but_not_moriio(monkeypatch):
     Common, builder, _, _ = _pd_builder(monkeypatch, connector="moriio")
     with pytest.raises(ValueError, match="P/D over moriio"):
         Common._check_window_ring(builder)
+
+
+def test_the_ring_is_allowed_under_pp(monkeypatch):
+    """PP keeps the ring on the drafting stage; only PCP and non-Mooncake P/D refuse."""
+    Common, builder, _, runner = _pd_builder(monkeypatch, connector="mooncake")
+    runner.config.pipeline_parallel_size = 8
+    Common._check_window_ring(builder)
+    runner.config.prefill_context_parallel_size = 2
+    with pytest.raises(ValueError, match="PCP 2"):
+        Common._check_window_ring(builder)

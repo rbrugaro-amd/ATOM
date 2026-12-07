@@ -694,3 +694,28 @@ def test_no_slot_regions_still_skips():
         )
         is True
     )
+
+
+def test_the_drafting_pp_stage_places_its_window_ring_after_the_kda_regions():
+    """Kimi-K3.1's DSpark ring planes follow a stage's KDA regions as they follow
+    the peer's, so they land after the peer's every KDA group and cursor."""
+    builder = kimi_builder({"kv_connector": "mooncake"}, pp_size=2, replayssm=True)
+    builder._ring_slot_tp_segments = lambda: [((4,), False)] * 2 + [(None, True)]
+
+    mla, slots = builder._pp_consumer_region_indices(1, 3 * 3 + 1 + 3)
+
+    # Three per-layer groups over the peer's 6 KDA layers, its cursor at 18,
+    # then the three ring planes.
+    assert slots[-4:] == [18, 19, 20, 21]
+
+
+def test_a_stage_without_the_draft_keeps_no_window_ring(monkeypatch):
+    from aiter.dist import parallel_state
+
+    monkeypatch.setattr(K3, "dspark_window_ring", lambda config: object())
+    monkeypatch.setattr(
+        parallel_state, "get_pp_group", lambda: SimpleNamespace(is_last_rank=False)
+    )
+    builder = kimi_builder({"kv_connector": "mooncake"}, pp_size=2)
+
+    assert K3._window_ring(builder) is None
