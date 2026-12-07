@@ -10,6 +10,27 @@ from types import MappingProxyType
 import numpy as np
 import torch
 import triton
+
+# [opus-mla patch] open HIP MLA decode (ATOM_OPUS_MLA=1); inert when unset or when the module is not mounted.
+try:
+    from atom.model_ops import atom_opus_mla as _opus_mla
+except ImportError:  # pragma: no cover
+    class _opus_mla:  # noqa: N801
+        @staticmethod
+        def enabled():
+            return False
+
+        @staticmethod
+        def dcp1_step(builder, bs, max_q_len):
+            return False
+
+        @staticmethod
+        def skip_meta_kwargs(planned):
+            return {}
+
+        @staticmethod
+        def plan_early(builder, kv_indptr_np, scheduled_bs, running_bs, max_q_len):
+            return None
 from aiter import (
     decode_update_mla_metadata_v1,
     dtypes,
@@ -1143,6 +1164,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         is_cp_round_robin: bool = False,
         prefix: str = "",
         varlen: bool = False,
+        skip_build: bool = False,
     ):
         """Plan the persistent MLA kernel's work over the ``prefix`` buffers
         (``ub{i}_`` for a micro-batch); return the plan's buffers by name.
@@ -1152,6 +1174,20 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         (``uni_seqlen_qo=-1``) and tiles only the rows that exist."""
         if self.kv_shuffled:
             return {}
+        if skip_build:
+            # [opus-mla patch] OPUS_MLA_FAST_PLAN: the opus host plan covers this step; publish the buffers only.
+            var = self.model_runner.forward_vars
+            return {
+                el: var[f"{prefix}{el}"]
+                for el in (
+                    "work_meta_data",
+                    "work_info_set",
+                    "work_indptr",
+                    "reduce_indptr",
+                    "reduce_final_map",
+                    "reduce_partial_map",
+                )
+            }
         assert num_reject_tokens is None or num_reject_tokens.shape[0] >= bs, (
             f"num_reject_tokens covers {num_reject_tokens.shape[0]} sequences "
             f"but this asks for {bs}; the update kernel loads one per work item "
@@ -3457,6 +3493,12 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
 
         var["kv_indptr"].np[1 : scheduled_bs + 1] = kv_indptr
         var["kv_indptr"].np[scheduled_bs + 1 : running_bs + 1] = sum_blocks
+        # [opus-mla patch] OPUS_MLA_PLAN_ASYNC: start this step's opus plan on the planner thread now
+        # (uniform steps only: a varlen verify step plans synchronously in update_plan, in finish_decode).
+        if not varlen:
+            _opus_mla.plan_early(
+                self, var["kv_indptr"].np, scheduled_bs, running_bs, max_seqlen_q
+            )
         if self.dcp_world_size > 1:
             # Global (un-sharded) token-level kv_indptr for the round-robin CP
             # causal mask (page_size=1 -> token granularity). context_lens is the
@@ -3650,11 +3692,32 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             # tail carries no query rows.
             varlen = self._varlen_step(batch, max_seqlen_q)
             meta_bs = scheduled_bs if cp_round_robin or varlen else running_bs
+            # [opus-mla patch] host work plan for the open HIP kernel (per step, outside the CUDA graph).
+            # Dispatch on running_bs, which is the size the graph was captured at; deciding on
+            # scheduled_bs would let a padded step skip the plan that its captured graph still runs.
+            # The plan itself stays on scheduled_bs: padded rows carry no query work.
+            # DCP8: the gathered heads (H_KERNEL); OPUS_MLA_DCP1: this rank's heads. OPUS_MLA_FAST_PLAN
+            # skips aiter's metadata on planned steps (skip_meta_kwargs is {} without it).
+            _opus_h = None
+            if (
+                cp_round_robin
+                and not self.is_sparse
+                and _opus_mla.enabled()
+                and _opus_mla.uses_opus_for_batch(running_bs)
+            ):
+                _opus_h = _opus_mla.H_KERNEL
+            elif (
+                not cp_round_robin
+                and not varlen
+                and _opus_mla.dcp1_step(self, running_bs, max_seqlen_q)
+            ):
+                _opus_h = self.persistent_num_heads
             ctx_mla_ps = self.set_mla_persistent_worker_buffers(
                 meta_bs,
                 max_seqlen_q,
                 is_cp_round_robin=cp_round_robin,
                 varlen=varlen,
+                **_opus_mla.skip_meta_kwargs(_opus_h is not None),
             )
             # The plan lays each sequence's queries `max_seqlen_q` rows apart
             # (`uni_seqlen_qo`); planned off `cu_seqlens_q` instead, aiter's
@@ -3670,6 +3733,22 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             ):
                 raise ragged_decode_refusal(
                     "the persistent MLA decode", lengths, max_seqlen_q
+                )
+            if _opus_h is not None:
+                # [opus-mla patch] A varlen verify step hands the planner its per-request
+                # query counts; every other step keeps the uniform plan. The host
+                # mirrors are still this step's: stage_decode wrote them on this thread.
+                var = self.model_runner.forward_vars
+                _opus_mla.update_plan(
+                    var["kv_indptr"].np, scheduled_bs, max_seqlen_q,
+                    qo_indptr_np=var["cu_seqlens_q"].np if varlen else None,
+                    h=_opus_h,
+                )
+                attn_metadata.opus_plan = _opus_mla.make_marker(
+                    running_bs,
+                    max_seqlen_q,
+                    _opus_h,
+                    not getattr(_opus_mla, "SKIP_META", False),
                 )
             ctx_mla_ps_sparse = {}
         for name, value in (*ctx_mla_ps.items(), *ctx_mla_ps_sparse.items()):
@@ -3810,6 +3889,30 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         attn_metadata.g_kv_indptr = (
             var["g_kv_indptr"].gpu[: bs + 1] if self.dcp_world_size > 1 else None
         )
+        # [opus-mla patch] mark the captured graph as using the persistent opus plan buffers.
+        # Same batch test as the runtime path, so each captured size bakes in the kernel it will replay.
+        if (
+            cp_round_robin
+            and not self.is_sparse
+            and _opus_mla.enabled()
+            and _opus_mla.uses_opus_for_batch(bs)
+        ):
+            attn_metadata.opus_plan = _opus_mla.make_marker(
+                bs, max_q_len, _opus_mla.H_KERNEL, not getattr(_opus_mla, "SKIP_META", False)
+            )
+            _opus_mla.skip_meta_kwargs(True)
+        elif not cp_round_robin and _opus_mla.dcp1_step(self, bs, max_q_len):
+            # OPUS_MLA_DCP1: the warm-up runs on an empty plan; replays run on each step's plan.
+            attn_metadata.opus_plan = _opus_mla.make_marker(
+                bs,
+                max_q_len,
+                self.persistent_num_heads,
+                not getattr(_opus_mla, "SKIP_META", False),
+            )
+            _opus_mla.publish_empty_plan()
+            _opus_mla.skip_meta_kwargs(True)
+        else:
+            _opus_mla.skip_meta_kwargs(False)
         if ctx_mla_ps_sparse is not None:
             for k, v in ctx_mla_ps_sparse.items():
                 setattr(attn_metadata, k, v)
@@ -3893,6 +3996,27 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         attn_metadata.g_kv_indptr = (
             var["g_kv_indptr"].gpu[: bs + 1] if cp_round_robin else None
         )
+        # [opus-mla patch] Same test finish_decode applies at replay, where running_bs is this
+        # graph's width. The plan is built here too: the startup cost curve replays these graphs
+        # without a prepare_decode. A graph wider than OPUS_MLA_MAX_BS (its width is
+        # min(tokens, max_num_seqs)) is planned over its first OPUS_MLA_MAX_BS requests: only the
+        # curve reads that plan, and a served step rebuilds it over its real requests.
+        if (
+            cp_round_robin
+            and not self.is_sparse
+            and _opus_mla.enabled()
+            and _opus_mla.uses_opus_for_batch(bs)
+        ):
+            plan_bs = min(bs, _opus_mla.MAX_BS)
+            _opus_mla.update_plan(
+                var["kv_indptr"].np, plan_bs, max_q_len,
+                qo_indptr_np=var["cu_seqlens_q"].np,
+            )
+            attn_metadata.opus_plan = _opus_mla.make_marker(bs, max_q_len)
+        else:
+            # [opus-mla patch] this graph has aiter's metadata: clear a previous capture's
+            # OPUS_MLA_FAST_PLAN skip (a no-op without that flag).
+            _opus_mla.skip_meta_kwargs(False)
         self._build_token_block_tables(attn_metadata, num_tokens, max_q_len)
         self._attach_selection(attn_metadata)
         attn_metadata.index_rows = self._decode_index_rows(

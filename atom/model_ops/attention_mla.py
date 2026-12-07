@@ -232,6 +232,15 @@ fused_bf16_bmm_cat_quant_pad_mla = mark_trace(
 mla_prefill_fwd = mark_trace(mla_prefill_fwd, prefix="mla_prefill", torch_compile=False)
 mla_decode_fwd = mark_trace(mla_decode_fwd, prefix="mla_decode", torch_compile=False)
 
+# [opus-mla patch] open HIP MLA decode (ATOM_OPUS_MLA=1); inert when unset or when the module is not mounted.
+try:
+    from atom.model_ops import atom_opus_mla as _opus_mla
+except ImportError:  # pragma: no cover
+    class _opus_mla:  # noqa: N801
+        @staticmethod
+        def select(attn_metadata, orig_fn, **kw):
+            return orig_fn
+
 # Paged Triton decode supports both interleaved and shuffled KV caches.
 triton_mla_decode_fwd = mark_trace(
     triton_mla_decode_fwd, prefix="mla_decode_triton", torch_compile=False
@@ -3324,7 +3333,21 @@ class MLAAttention(nn.Module):
                 )
 
             seg_kv_buffer_4d = kv_buffer.view(-1, page_size, 1, q.shape[-1])
-            _, final_lse = mla_decode_fwd(
+            # [opus-mla patch] target-model DCP+MTP causal decode -> opus kernel; else original.
+            _decode_fn = _opus_mla.select(
+                attn_metadata,
+                mla_decode_fwd,
+                q=q,
+                kv_buffer=seg_kv_buffer_4d,
+                o=o,
+                q_scale=self._q_scale,
+                kv_scale=self._k_scale,
+                causal=causal,
+                cp_world_size=cp_world_size,
+                max_q_len=max_q_len,
+                page_size=page_size,
+            )
+            _, final_lse = _decode_fn(
                 q,
                 seg_kv_buffer_4d,
                 o,
