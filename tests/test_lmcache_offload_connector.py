@@ -5906,6 +5906,22 @@ def test_cpu_budget_split_counts_the_draft_layer_on_the_last_stage(monkeypatch):
     assert budgets[3] < budgets[0]
 
 
+
+def test_cpu_budget_split_by_bytes_follows_the_stage_weights(monkeypatch):
+    # ATOM_OFFLOAD_POOL_SCALE=bytes with explicit stage weights: shares follow
+    # the weights, the total is unchanged; the layers default ignores them.
+    monkeypatch.setenv("ATOM_OFFLOAD_POOL_STAGE_WEIGHTS", "1,1,1,5")
+    assert _budgets(pp_size=4, num_hidden=80, draft_layers=None) == pytest.approx(
+        [256.0] * 4
+    )
+    monkeypatch.setenv("ATOM_OFFLOAD_POOL_SCALE", "bytes")
+    budgets = _budgets(pp_size=4, num_hidden=80, draft_layers=None)
+    assert sum(budgets) == pytest.approx(1024.0)
+    assert budgets == pytest.approx([128.0, 128.0, 128.0, 640.0])
+    monkeypatch.setenv("ATOM_OFFLOAD_POOL_SCALE", "tokens")
+    with pytest.raises(ValueError, match="ATOM_OFFLOAD_POOL_SCALE"):
+        _budgets(pp_size=4, num_hidden=80, draft_layers=None)
+
 # ---------------------------------------------------------------------------
 # LMCache engine identity across DP replicas
 # ---------------------------------------------------------------------------
