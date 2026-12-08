@@ -189,9 +189,9 @@ def concat_passes(
         lo, hi = lo + row_base, hi + row_base
         cuts = band_offsets(row_ends[lo:hi], plane_capacity, offsets[lo:hi])
         bands = tuple((a + lo, b + lo) for a, b in cuts)
-        requests = ()
+        members = ()
         if dense:
-            requests = tuple(
+            members = tuple(
                 (
                     int(row_cu[r]),
                     int(row_cu[r + 1]),
@@ -214,7 +214,7 @@ def concat_passes(
                 lo,
                 hi,
                 bands,
-                requests=requests,
+                requests=members,
             )
         )
         first = end

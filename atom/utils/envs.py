@@ -739,6 +739,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS": lambda: int(
         os.getenv("ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS", "16384")
     ),
+    # Debug, under ATOM_DSA_PREFILL_DENSE_HIP: rescore every dense step on the
+    # packed path too and log the share of its selection the dense one kept.
+    "ATOM_DSA_PREFILL_DENSE_HIP_CHECK": lambda: _flag_env(
+        "ATOM_DSA_PREFILL_DENSE_HIP_CHECK", "0"
+    ),
     # Under ATOM_DSA_PREFILL_DENSE_HIP: the row width from which the top-k is
     # aiter's sampled selector (one read of the row) rather than the per-row
     # prefill top-k; aiter measured it ahead from 131072 columns at k=2048.

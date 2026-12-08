@@ -216,6 +216,39 @@ def test_dense_hip_passes_match_dense(
 
 
 @needs_gpu
+@pytest.mark.skipif(
+    not score.dense_hip_supported(HEADS, DIM), reason="HIP fp8_mqa_logits (gfx950)"
+)
+def test_dense_hip_check_logs_full_recall(monkeypatch, caplog):
+    """ATOM_DSA_PREFILL_DENSE_HIP_CHECK rescores on the packed path and logs the
+    dense selection's recall of it; the dense result is what is returned."""
+    for name, value in (("", "1"), ("_MIN_KEYS", "0"), ("_CHECK", "1")):
+        monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP" + name, value)
+    monkeypatch.setenv("ATOM_DSA_PREFILL_SAMPLED_MIN_KEYS", "0")
+    torch.manual_seed(7)
+    q = torch.randn(7, HEADS, DIM, device="cuda", dtype=torch.float32).to(FP8)
+    w = torch.rand(7, HEADS, device="cuda", dtype=torch.float32)
+    keys = torch.randn(1282, DIM, device="cuda", dtype=torch.bfloat16)
+    table = torch.randperm(26, device="cuda").to(torch.int32).view(2, 13)
+    starts = torch.tensor([0] * 4 + [513] * 3, device="cuda", dtype=torch.int32)
+    vis = torch.tensor(VISIBLE, device="cuda", dtype=torch.int32)
+    cache, _, expected = _expected(q, w, keys, table, starts, vis, 64, True, True)
+    plane = LogitsWorkspace(1536, "cuda")
+    builder, var = _builder(0, 1, "", plane, ConcatKeyWorkspace(800, DIM, FP8, "cuda"))
+    builder.index_n_heads = HEADS
+    builder.model_runner.config = SimpleNamespace(
+        hf_config=SimpleNamespace(index_head_dim=DIM)
+    )
+    rows = _rows(builder, var, table, starts, False, "")
+    out = torch.full((7, 64), -99, dtype=torch.int32, device="cuda")
+    with caplog.at_level("INFO", logger="atom"):
+        score.score_topk(q, w, IndexCache(cache, None, BLOCK), rows, topk=64, out=out)
+    line = [r.getMessage() for r in caplog.records if "DSA dense check" in r.getMessage()]
+    assert len(line) == 1 and "rows=7" in line[0] and "counts_equal=True" in line[0]
+    assert "min=1.000000" in line[0]  # random keys: no near ties at k=64
+
+
+@needs_gpu
 def test_dense_hip_flag_off_plans_packed(monkeypatch):
     """Off (the default) the plan carries no requests: the packed path runs."""
     monkeypatch.delenv("ATOM_DSA_PREFILL_DENSE_HIP", raising=False)

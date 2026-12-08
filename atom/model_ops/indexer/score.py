@@ -22,6 +22,7 @@ FP8 launch, the top-k -- follows the rows alone and is recorded.
 """
 
 import functools
+import logging
 
 import torch
 from aiter import cp_gather_indexer_k_quant_cache, dtypes
@@ -47,6 +48,8 @@ from atom.utils.region_graph import eager_region
 from .layout import MFMA, NATURAL
 from .rows import IndexCache, IndexRows
 from .workspace import dense_band_rows
+
+logger = logging.getLogger("atom")
 
 # gfx1250 scores the FP8 plane with FlyDSL's paged MQA logits (8-row pages
 # included); it reads the same packed preshuffled pages as the Triton kernel
@@ -113,6 +116,8 @@ def score_topk(
             query, weights, cache, rows, topk, out
         ):
             _score_concat_passes(query, weights, cache, rows, topk, stable, out)
+        elif envs.ATOM_DSA_PREFILL_DENSE_HIP_CHECK:
+            _check_dense_selection(query, weights, cache, rows, topk, out)
         if not request_local:  # places in the step's gathered run
             n = rows.row_ends.shape[0]
             picked, starts = out[:n], rows.concat.row_starts[:n].unsqueeze(1)
@@ -426,6 +431,37 @@ def _score_concat_passes_dense(query, weights, cache, rows, topk, out) -> bool:
                         plane, starts, ends, out[a:b], None, m, n, 1, k=topk
                     )
     return True
+
+
+_dense_checks = 0
+
+
+def _check_dense_selection(query, weights, cache, rows, topk, out):
+    """Debug (`ATOM_DSA_PREFILL_DENSE_HIP_CHECK`): rescore the step on the
+    packed path and log how much of its selection the dense one kept."""
+    global _dense_checks
+    n = rows.row_ends.shape[0]
+    ref = torch.full_like(out[:n], -1)
+    _score_concat_passes(query, weights, cache, rows, topk, False, ref)
+    got = out[:n].sort(1).values
+    want = ref.sort(1).values
+    at = torch.searchsorted(want, got).clamp_max_(topk - 1)
+    hit = ((want.gather(1, at) == got) & (got >= 0)).sum(1)
+    valid = (want >= 0).sum(1)
+    recall = hit.float() / valid.clamp_min(1).float()
+    same = (valid == (got >= 0).sum(1)).all()
+    _dense_checks += 1
+    logger.info(
+        "DSA dense check %d: rows=%d keys<=%d recall mean=%.6f min=%.6f "
+        "rows<1=%d counts_equal=%s",
+        _dense_checks,
+        n,
+        rows.width,
+        float(recall.mean()),
+        float(recall.min()),
+        int((recall < 1).sum()),
+        bool(same),
+    )
 
 
 def _gather_pass_keys(cache, keys, p):
