@@ -365,6 +365,9 @@ class PageUnitCheckpointStore:
         # Whether an image's first restore refreshes its LRU place, or only a
         # later one does (ATOM_STATE_CHECKPOINT_REFRESH_FIRST_RESTORE).
         self._refresh_first_restore = envs.ATOM_STATE_CHECKPOINT_REFRESH_FIRST_RESTORE
+        # Whether an image's first restore instead moves it to the LRU head,
+        # the next one spent (ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE).
+        self._demote_first_restore = envs.ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE
         self._inflight_stores: list[int] = []
         self._queued_restores: list[tuple[int, CheckpointRestoreOp]] = []
         self._inflight_restores: list[int] = []
@@ -572,7 +575,14 @@ class PageUnitCheckpointStore:
         # files the anchor that replaces it; left where it was filed it ages
         # out ahead of the live anchors instead of beside them. An image read
         # again is shared, and kept warm.
-        if self._refresh_first_restore or record.restores > 1:
+        # Demoted, it goes to the head instead: an anchor filed before it but
+        # not yet read belongs to a session that is still out (a long tool
+        # call, a slow decode), and is the one worth keeping.
+        if record.restores > 1:
+            self._lru.move_to_end(checkpoint_id)
+        elif self._demote_first_restore:
+            self._lru.move_to_end(checkpoint_id, last=False)
+        elif self._refresh_first_restore:
             self._lru.move_to_end(checkpoint_id)
         op = CheckpointRestoreOp(
             dst_slot=dst_slot,

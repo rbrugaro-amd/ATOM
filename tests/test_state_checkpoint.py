@@ -34,6 +34,7 @@ from atom.model_engine.engine_stats import EngineStats
 from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointCoordinator,
     PagedStateCheckpointSpec,
+    PageUnitCheckpointStore,
 )
 from atom.model_engine.prefix_hash import full_prompt_blocks
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
@@ -5394,3 +5395,99 @@ def test_an_abort_after_a_failed_load_and_repark_waits_for_the_new_load():
     assert seq.id not in sched.deferred_free_blocks
     assert seq.id not in sched.finished_recving_kv_req_ids
     assert sched._num_parked_remote_kv == 0
+
+
+class TestDemoteFirstRestore:
+    """ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE: a read anchor is spent next.
+
+    The store files one image per unit here (image = unit = 10 bytes), so a
+    pool of N units holds N anchors and every further store evicts one.
+    """
+
+    @staticmethod
+    def _store(monkeypatch, *, demote, refresh="0", units=4):
+        monkeypatch.setenv(
+            "ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE", "1" if demote else "0"
+        )
+        monkeypatch.setenv("ATOM_STATE_CHECKPOINT_REFRESH_FIRST_RESTORE", refresh)
+        return PageUnitCheckpointStore(
+            BlockPool(units), PagedStateCheckpointSpec(10, 10, "layout", 10)
+        )
+
+    @staticmethod
+    def _file(store, prefix_hash):
+        assert store.begin_store(prefix_hash, src_slot=0) is not None
+        store.complete_inflight()
+
+    @staticmethod
+    def _read(store, prefix_hash, dst_slot=0):
+        assert store.begin_restore(prefix_hash, dst_slot=dst_slot) is not None
+        store.take_restore_ops()
+        store.complete_inflight()
+
+    def test_off_by_default(self, monkeypatch):
+        monkeypatch.delenv("ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE", raising=False)
+        store = PageUnitCheckpointStore(
+            BlockPool(4), PagedStateCheckpointSpec(10, 10, "layout", 10)
+        )
+        assert store._demote_first_restore is False
+
+    def test_a_first_restore_puts_the_image_at_the_head(self, monkeypatch):
+        store = self._store(monkeypatch, demote=True)
+        for h in (1, 2, 3):
+            self._file(store, h)
+        self._read(store, 3)
+
+        assert store._next_victim() == store.lookup(3)
+
+    def test_a_second_restore_still_refreshes(self, monkeypatch):
+        """A prefix read twice is shared, and kept warm as before."""
+        store = self._store(monkeypatch, demote=True)
+        for h in (1, 2, 3):
+            self._file(store, h)
+        self._read(store, 1)
+        self._read(store, 1)
+
+        assert store._next_victim() == store.lookup(2)
+        assert next(reversed(store._lru)) == store.lookup(1)
+
+    def test_demote_wins_over_refresh_first_restore(self, monkeypatch):
+        store = self._store(monkeypatch, demote=True, refresh="1")
+        for h in (1, 2):
+            self._file(store, h)
+        self._read(store, 2)
+
+        assert store._next_victim() == store.lookup(2)
+
+    def test_a_pinned_head_is_passed_over(self, monkeypatch):
+        """Demoted while its copy is still queued, it is not spent under it."""
+        store = self._store(monkeypatch, demote=True)
+        for h in (1, 2):
+            self._file(store, h)
+        assert store.begin_restore(2, dst_slot=0) is not None
+
+        assert store._next_victim() == store.lookup(1)
+
+    @pytest.mark.parametrize("demote", [False, True])
+    def test_an_idle_session_outlives_anchors_fast_sessions_already_read(
+        self, monkeypatch, demote
+    ):
+        """The C=64 AgentX failure, in four slots.
+
+        Session A files its anchor and goes quiet (a long tool call). Session B
+        runs turns back to back: each turn reads the anchor of the one before
+        and files its own. Without demotion every read anchor of B stays
+        behind A's in the LRU, so B's third turn evicts A's only anchor and A's
+        next turn recomputes its whole prompt. With it, B's read anchors go to
+        the head and are spent first, and A's survives.
+        """
+        store = self._store(monkeypatch, demote=demote)
+        idle = 100
+        self._file(store, idle)
+        self._file(store, 1)  # B, turn 1
+        for turn in range(2, 6):
+            self._read(store, turn - 1)  # B's next turn resumes...
+            self._file(store, turn)  # ...and files the anchor that replaces it
+
+        assert (store.lookup(idle) >= 0) is demote
+        assert store.lookup(5) >= 0, "B's live anchor is kept either way"

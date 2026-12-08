@@ -621,6 +621,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STATE_CHECKPOINT_REFRESH_FIRST_RESTORE": lambda: (
         os.getenv("ATOM_STATE_CHECKPOINT_REFRESH_FIRST_RESTORE", "1") == "1"
     ),
+    # Set to 1 so that a PAGE-backed state checkpoint's first restore moves it
+    # to the head of the store's LRU -- the next image spent -- instead of
+    # leaving it where it was filed. Left in place, a spent prompt-end anchor
+    # still outlives every anchor filed before it, so under a closed loop of
+    # sessions with uneven think times the store fills with anchors fast
+    # sessions have already read, and an idle session's only (unread) anchor
+    # is evicted first: its next turn recomputes the whole prompt. Demoted,
+    # the store holds about one live anchor per session. A second restore (a
+    # prefix several requests share) refreshes the image as before. Takes
+    # precedence over ATOM_STATE_CHECKPOINT_REFRESH_FIRST_RESTORE.
+    "ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE": lambda: _flag_env(
+        "ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE"
+    ),
     # Kimi-K3 latent MoE: quantize `routed_expert_{up,down}_proj` (stored BF16
     # in the checkpoint) to MXFP4 after load, as before #2776 made a layer the
     # checkpoint stores unquantized stay BF16. ~7 GB/rank of replicated weight
