@@ -145,6 +145,27 @@ from .token_layout.slots import slot_mapping
 
 logger = logging.getLogger("atom")
 
+
+def device_whole_row_planner(builder):
+    """ATOM_MLA_PREFILL_DEVICE_PLAN's whole-row planner for ``builder``'s dcp=1
+    sparse prefill, or None when aiter plans. Built once per builder."""
+    if not envs.ATOM_MLA_PREFILL_DEVICE_PLAN:
+        return None
+    planner = getattr(builder, "_whole_row_planner", False)
+    if planner is False:
+        mode = envs.ATOM_MLA_PREFILL_DEVICE_PLAN
+        planner = None
+        if mode in (1, 2) and builder.is_sparse and builder.dcp_world_size <= 1:
+            from atom.model_ops.sparse_mla_work_plan import WholeRowPlanner
+
+            planner = WholeRowPlanner(xcd_order=mode == 1)
+            logger.info(
+                "sparse MLA prefill: device whole-row work plan (%s order)",
+                "XCD-major" if mode == 1 else "consecutive",
+            )
+        builder._whole_row_planner = planner
+    return planner
+
 # The step's per-token index buffers a TBO decode micro-batch reads its own
 # copy of (`_ubatch_decode_token_rows`), where the step allocated them.
 _UBATCH_INDEX_TOKEN_ROWS = (
@@ -2354,6 +2375,18 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         if self.dcp_sparse_prefill_nonps and not local_heads:
             return
         work = self._sparse_prefill_work_views(prefix, num_heads)
+        planner = device_whole_row_planner(self)
+        if planner is not None and self.dcp_world_size <= 1 and not local_heads:
+            # dcp=1: every row is one unsplit item (index_topk keys at most), so
+            # the plan is written on the device rather than by aiter's planner.
+            planner.plan(
+                attn_metadata.sparse_kv_indptr,
+                attn_metadata.sparse_kv_indptr.shape[0] - 1,
+                work,
+            )
+            for name, buffer in work.items():
+                setattr(attn_metadata, f"sparse_prefill_{name}", buffer)
+            return
         get_mla_metadata_v1(
             attn_metadata.sparse_cu_seqlens_q,
             attn_metadata.sparse_kv_indptr,

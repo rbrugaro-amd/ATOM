@@ -423,6 +423,8 @@ def test_work_plan_preserves_transport_granularity(
         "PERSISTENT_WORK_BUFFERS": WORK,
         "_MLA_SPLIT_BUDGET_AUTO": -1,
         "get_mla_metadata_v1": lambda *a, **k: plans.append(k["kv_granularity"]),
+        # ATOM_MLA_PREFILL_DEVICE_PLAN off: aiter plans.
+        "device_whole_row_planner": lambda builder: None,
     }
     exec(  # noqa: S102 - execute the production initializer field and plan builder
         compile(

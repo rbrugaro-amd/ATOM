@@ -790,6 +790,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # "kv" skips the first condition and warns when it cannot be taken. The cap
     # counts gathered rows (each request padded to whole local blocks), >= 0.
     "ATOM_DCP_SPARSE_PREFILL": lambda: os.getenv("ATOM_DCP_SPARSE_PREFILL", "auto"),
+    # dcp=1 sparse MLA prefill: write the persistent kernel's whole-row work plan
+    # with one small device kernel instead of aiter's get_mla_metadata_v1
+    # (~1.4 ms a step at 8K rows). 1: rows dealt XCD-major (the workgroups of an
+    # XCD run consecutive tokens together, for L2 reuse of shared top-k keys);
+    # 2: consecutive runs per workgroup, as aiter deals them; 0: aiter (default).
+    "ATOM_MLA_PREFILL_DEVICE_PLAN": lambda: int(
+        os.getenv("ATOM_MLA_PREFILL_DEVICE_PLAN", "0")
+    ),
     "ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS": lambda: int(
         os.getenv("ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS", str(1 << 20))
     ),
