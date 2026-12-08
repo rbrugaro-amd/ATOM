@@ -46,6 +46,7 @@ shared 1.0, and the pool declares no per-token scale planes.
 """
 
 import logging
+import os
 from typing import ClassVar
 
 import aiter
@@ -315,6 +316,9 @@ class KimiK3DSparkGQA(DSparkDraftModel):
 
     block_attention_is_mla = False
     kv_pool_spec = DraftKvPoolSpec()
+    # Experiment: verify sampled drafts as one block (Sun et al. 2024), as the
+    # golden probabilistic-block AL curve was measured.
+    lossless_block_verify = os.environ.get("ATOM_K3_DSPARK_BLOCK_VERIFY", "0") == "1"
     # The window ring this draft's KV lives in, or None for the paged pool;
     # only the sliding-window draft sets one (`dspark_window_ring`).
     window_ring = None
