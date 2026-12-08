@@ -65,6 +65,24 @@ gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 
 @gpu
+def test_plan_under_cuda_default_device():
+    # The model runner can run under a CUDA default-device context; the planner's
+    # pinned host table must still be built on the CPU.
+    dev = torch.device("cuda")
+    rows, w = 64, 256
+    kv_indptr = torch.arange(0, rows + 1, dtype=torch.int32, device=dev) * 16
+    work = {
+        "work_meta_data": torch.zeros(2, dtype=torch.int64, device=dev),
+        "work_indptr": torch.zeros(w + 1, dtype=torch.int32, device=dev),
+        "work_info_set": torch.zeros((rows, 8), dtype=torch.int32, device=dev),
+        "reduce_indptr": torch.ones(w + 1, dtype=torch.int32, device=dev),
+    }
+    with torch.device("cuda"):
+        WholeRowPlanner(xcd_order=True).plan(kv_indptr, rows, work)
+    torch.cuda.synchronize()
+    assert work["work_indptr"].tolist() == whole_row_work_indptr(rows, whole_row_lanes(w, True))
+
+@gpu
 @pytest.mark.parametrize("xcd", [True, False])
 def test_device_items_match_reference(xcd):
     dev = torch.device("cuda")

@@ -149,8 +149,11 @@ class WholeRowPlanner:
         ikey = (rows, num_workers, str(device))
         indptr = self._indptr.get(ikey)
         if indptr is None:
+            # Explicitly on the host: the model runner may run under a CUDA
+            # default-device context, where a device-less torch.tensor() would
+            # land on the GPU and cannot be pinned.
             indptr = torch.tensor(
-                whole_row_work_indptr(rows, lanes), dtype=torch.int32
+                whole_row_work_indptr(rows, lanes), dtype=torch.int32, device="cpu"
             ).pin_memory()
             if len(self._indptr) > 64:
                 self._indptr.clear()
