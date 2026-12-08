@@ -1061,6 +1061,14 @@ class Scheduler:
         self._balance_token_weight = envs.ATOM_DP_PREFILL_BALANCE_TOKEN_WEIGHT
         self._balance_slack = envs.ATOM_DP_PREFILL_BALANCE_SLACK
         self._balance_min_tokens = envs.ATOM_DP_PREFILL_BALANCE_MIN_TOKENS
+        # Waiting-queue order for new prefills (ATOM_PREFILL_ORDER); see
+        # `_order_waiting_cheap_first`.
+        self._cheap_first = envs.ATOM_PREFILL_ORDER == "cheap_first"
+        self._cheap_tokens = envs.ATOM_PREFILL_CHEAP_TOKENS
+        self._max_bypass_s = envs.ATOM_PREFILL_MAX_BYPASS_S
+        self._cheap_scan = envs.ATOM_PREFILL_CHEAP_SCAN
+        # Fallback arrival stamps for requests whose `arrive_time` is unset.
+        self._cheap_first_seen: dict[int, float] = {}
         # This tick's prefill cost limit and what admission has spent of it;
         # see `_prefill_room`.
         self._tick_cost_limit = math.inf
@@ -1543,6 +1551,67 @@ class Scheduler:
         ):
             return False
         return self._unschedulable_reason(seq) is None
+
+    def _cheap_first_aged(self, seq: Sequence, now: float) -> bool:
+        """Whether `seq` has waited past ATOM_PREFILL_MAX_BYPASS_S and may no
+        longer be passed."""
+        arrived = seq.arrive_time or self._cheap_first_seen.setdefault(seq.id, now)
+        return now - arrived >= self._max_bypass_s
+
+    def _cheap_first_class(self, seq: Sequence, now: float) -> int:
+        """0 for a request that goes first under cheap_first, 1 otherwise.
+
+        Large means a fresh admission whose uncached prompt -- tokens past the
+        hit `can_allocate` would grant now, gates included -- exceeds
+        ATOM_PREFILL_CHEAP_TOKENS, or one the pool cannot take at all. Anything
+        else stays in front: a request that already holds blocks (a resume, a
+        preempted or parked one) or is not prefill work this tick, and one past
+        the aging bound.
+        """
+        if (
+            seq.block_table
+            or not self._is_admittable_prefill(seq)
+            or self._cheap_first_aged(seq, now)
+        ):
+            return 0
+        cached_blocks = self.block_manager.can_allocate_memoized(seq)
+        if cached_blocks < 0:
+            return 1
+        uncached = seq.num_tokens - cached_blocks * self.block_manager.hash_block_size
+        return 0 if uncached <= self._cheap_tokens else 1
+
+    def _order_waiting_cheap_first(self) -> None:
+        """Stable-partition the first ATOM_PREFILL_CHEAP_SCAN waiting requests
+        into cheap then large (`_cheap_first_class`), arrival order kept within
+        each class; the rest of the queue keeps its place behind them.
+
+        The probe is the memoised one the delayer and the cost estimate use,
+        so a request whose prefix did not move is not re-walked.
+        """
+        scan = min(len(self.waiting), self._cheap_scan)
+        if scan < 2:
+            return
+        now = time.time()
+        if len(self._cheap_first_seen) > 4 * max(len(self.waiting), 16):
+            live = {seq.id for seq in self.waiting}
+            self._cheap_first_seen = {
+                k: v for k, v in self._cheap_first_seen.items() if k in live
+            }
+        head = [self.waiting.popleft() for _ in range(scan)]
+        classes = [self._cheap_first_class(seq, now) for seq in head]
+        ordered = [seq for c, seq in zip(classes, head) if c == 0]
+        ordered += [seq for c, seq in zip(classes, head) if c == 1]
+        self.waiting.extendleft(reversed(ordered))
+
+    def _cheap_first_passes(self, seq: Sequence) -> bool:
+        """Under cheap_first, whether admission may set `seq` aside and try the
+        requests behind it instead of stopping (a large request the budget or
+        the pool cannot take this step). Never past the aging bound."""
+        return (
+            self._cheap_first
+            and not seq.block_table
+            and not self._cheap_first_aged(seq, time.time())
+        )
 
     def _waiting_prefills(self):
         for seq in self.waiting:
@@ -3086,6 +3155,11 @@ class Scheduler:
                 num_scheduled_tokens.append(chunk)
 
         # ---- Phase 2: new requests from waiting ----
+        if self._cheap_first:
+            self._order_waiting_cheap_first()
+        # Large requests cheap_first set aside this pass (`_cheap_first_passes`);
+        # back at the head, in order, once admission is done.
+        cheap_first_passed: list[Sequence] = []
         prefix_waiters: deque[Sequence] = deque()
         prefix_bypass_left = self._prefix_bypass_limit()
         # Early-loading requests held in `prefix_waiters` (they keep their place
@@ -3325,6 +3399,12 @@ class Scheduler:
             hbm_probe = self._reprobe_after_tier_answer(seq, hbm_probe, probed_tier_kv)
             num_cached_blocks = hbm_probe.num_cached_blocks
             if num_cached_blocks < 0:
+                if (
+                    self._cheap_first_passes(seq)
+                    and len(cheap_first_passed) < self._cheap_scan
+                ):
+                    cheap_first_passed.append(seq)
+                    continue
                 self.waiting.appendleft(seq)
                 break
             if (
@@ -3391,6 +3471,13 @@ class Scheduler:
                 or (atomic_prefill and chunk < num_new_tokens)
                 or self._waits_below_resume(seq, start, chunk, resume)
             ):
+                if (
+                    chunk is None
+                    and self._cheap_first_passes(seq)
+                    and len(cheap_first_passed) < self._cheap_scan
+                ):
+                    cheap_first_passed.append(seq)
+                    continue
                 self.waiting.appendleft(seq)
                 break
             # Before the allocation commits the probe's joint boundary: a
@@ -3581,6 +3668,8 @@ class Scheduler:
                 len(skipped_waiting_requests),
             )
             self.waiting.extend(skipped_waiting_requests)
+        if cheap_first_passed:
+            self.waiting.extendleft(reversed(cheap_first_passed))
         if prefix_waiters:
             # Keep deferred requests in arrival order while bounded lookahead
             # admits independent work without extending their deadlines.

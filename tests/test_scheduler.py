@@ -4606,3 +4606,124 @@ class TestMixedSpecDecodeReserve:
         # 16 - one reserved row of 4 = 12 for prefill, and nothing left over.
         assert batch.num_scheduled_tokens[0] == 12
         assert batch.total_tokens_num == 16
+
+
+# ── ATOM_PREFILL_ORDER=cheap_first ───────────────────────────────────────────
+class TestCheapFirstOrder:
+    """Cheap continuation turns go before large prefills; large ones age in."""
+
+    @staticmethod
+    def _sched(monkeypatch, order, *, cheap=8, bypass="30", **overrides):
+        monkeypatch.setenv("ATOM_PREFILL_ORDER", order)
+        monkeypatch.setenv("ATOM_PREFILL_CHEAP_TOKENS", str(cheap))
+        monkeypatch.setenv("ATOM_PREFILL_MAX_BYPASS_S", bypass)
+        cfg = dict(
+            num_kvcache_blocks=40,
+            max_num_seqs=8,
+            max_num_batched_tokens=16,
+            max_model_len=128,
+        )
+        cfg.update(overrides)
+        return Scheduler(MockConfig(**cfg))
+
+    @staticmethod
+    def _arrive(sched, seq, age_s=0.0):
+        seq.arrive_time = time.time() - age_s
+        sched.add(seq)
+        return seq
+
+    def test_default_is_fcfs(self, monkeypatch):
+        monkeypatch.delenv("ATOM_PREFILL_ORDER", raising=False)
+        assert Scheduler(MockConfig())._cheap_first is False
+
+    def test_an_unknown_order_is_refused(self, monkeypatch):
+        monkeypatch.setenv("ATOM_PREFILL_ORDER", "sjf")
+        with pytest.raises(ValueError):
+            Scheduler(MockConfig())
+
+    def test_fcfs_keeps_a_small_request_behind_a_large_head(
+        self, monkeypatch, seq_factory
+    ):
+        sched = self._sched(monkeypatch, "fcfs")
+        big = self._arrive(sched, seq_factory(list(range(100, 160))))
+        small = self._arrive(sched, seq_factory([1, 2, 3, 4]))
+
+        batch, _ = sched.schedule()
+
+        assert batch.req_ids == [big.id]
+        assert list(sched.waiting) == [small]
+
+    def test_cheap_first_puts_the_small_request_ahead(self, monkeypatch, seq_factory):
+        sched = self._sched(monkeypatch, "cheap_first")
+        big = self._arrive(sched, seq_factory(list(range(100, 160))))
+        small = self._arrive(sched, seq_factory([1, 2, 3, 4]))
+
+        batch, _ = sched.schedule()
+
+        # The 12 tokens left are under the 64-token chunk alignment, so the
+        # large request waits a step -- at the head, not behind later arrivals.
+        assert batch.req_ids == [small.id]
+        assert list(sched.waiting) == [big]
+
+    def test_arrival_order_is_kept_within_a_class(self, monkeypatch, seq_factory):
+        sched = self._sched(monkeypatch, "cheap_first", max_num_batched_tokens=128)
+        big1 = self._arrive(sched, seq_factory(list(range(100, 120))))
+        small1 = self._arrive(sched, seq_factory([1, 2, 3, 4]))
+        big2 = self._arrive(sched, seq_factory(list(range(200, 220))))
+        small2 = self._arrive(sched, seq_factory([5, 6, 7, 8]))
+
+        sched._order_waiting_cheap_first()
+
+        assert list(sched.waiting) == [small1, small2, big1, big2]
+
+    def test_the_class_is_the_uncached_prompt_not_its_length(
+        self, monkeypatch, seq_factory
+    ):
+        """A long continuation turn whose prefix is resident is cheap."""
+        sched = self._sched(monkeypatch, "cheap_first", max_num_batched_tokens=128)
+        new = self._arrive(sched, seq_factory(list(range(100, 124))))
+        turn = self._arrive(sched, seq_factory(list(range(200, 228))))
+        hits = {new.id: 0, turn.id: 6}  # 24 of turn's 28 tokens resident
+        monkeypatch.setattr(
+            sched.block_manager, "can_allocate_memoized", lambda seq: hits[seq.id]
+        )
+
+        sched._order_waiting_cheap_first()
+
+        assert list(sched.waiting) == [turn, new]
+
+    def test_an_aged_large_request_is_not_passed(self, monkeypatch, seq_factory):
+        sched = self._sched(monkeypatch, "cheap_first", bypass="5")
+        big = self._arrive(sched, seq_factory(list(range(100, 160))), age_s=10)
+        small = self._arrive(sched, seq_factory([1, 2, 3, 4]))
+
+        batch, _ = sched.schedule()
+
+        assert batch.req_ids == [big.id]
+        assert list(sched.waiting) == [small]
+
+    def test_a_large_head_the_pool_cannot_take_is_passed(
+        self, monkeypatch, seq_factory
+    ):
+        """FCFS stops admission at a head `can_allocate` refuses; cheap_first
+        sets it aside, admits what fits behind it and keeps it at the head."""
+        for order, admitted in (("fcfs", False), ("cheap_first", True)):
+            sched = self._sched(
+                monkeypatch,
+                order,
+                num_kvcache_blocks=10,
+                max_num_batched_tokens=64,
+                max_model_len=40,
+            )
+            holder = seq_factory(list(range(300, 324)))  # 6 of 10 blocks
+            sched.add(holder)
+            sched.schedule()
+            holder.num_cached_tokens = holder.num_prompt_tokens
+            holder.append_token(99)
+            big = self._arrive(sched, seq_factory(list(range(100, 124))))  # 6 blocks
+            mid = self._arrive(sched, seq_factory(list(range(200, 212))))  # 3 blocks
+
+            batch, _ = sched.schedule()
+
+            assert (batch is not None and mid.id in batch.req_ids) is admitted, order
+            assert sched.waiting[0] is big, order

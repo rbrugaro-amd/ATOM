@@ -1520,6 +1520,36 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # They are configured via --dspark-config (JSON dict) and carried in
     # config.dspark (see atom/config.py DSparkConfig). See
     # recipes/DSpark.md.
+    # --- Waiting-queue order for new prefills ---
+    # "fcfs" (default) admits waiting requests strictly in arrival order: a
+    # head that does not fit the step's budget or the KV pool stops admission
+    # for every request behind it. "cheap_first" lets requests whose uncached
+    # prompt (tokens past their prefix-cache hit) is at most
+    # ATOM_PREFILL_CHEAP_TOKENS go before larger ones, arrival order within
+    # each class, and lets a large request that cannot be admitted this step
+    # be passed rather than stop admission. A multi-turn agentic workload is
+    # mostly continuation turns that compute a few thousand tokens queued
+    # behind the occasional 100k+ token first turn or recompute; moving them
+    # first cuts mean TTFT without changing the prefill work.
+    "ATOM_PREFILL_ORDER": lambda: _choice_env(
+        "ATOM_PREFILL_ORDER", "fcfs", ("fcfs", "cheap_first")
+    ),
+    # cheap_first: the uncached-token threshold of the cheap class.
+    "ATOM_PREFILL_CHEAP_TOKENS": lambda: _int_env(
+        "ATOM_PREFILL_CHEAP_TOKENS", 16384, min_value=1
+    ),
+    # cheap_first: aging bound in seconds. A request that has waited this long
+    # since it arrived joins the cheap class (in arrival order, so ahead of any
+    # later cheap request) and is never passed again, so a large request waits
+    # at most about this long plus one FCFS turn.
+    "ATOM_PREFILL_MAX_BYPASS_S": lambda: _positive_float_env(
+        "ATOM_PREFILL_MAX_BYPASS_S", "30"
+    ),
+    # cheap_first: how many waiting requests are classified (one memoised
+    # prefix probe each) and reordered per step; the rest keep their order.
+    "ATOM_PREFILL_CHEAP_SCAN": lambda: _int_env(
+        "ATOM_PREFILL_CHEAP_SCAN", 64, min_value=2
+    ),
     # --- PrefillDelayer (cross-DP prefill alignment) ---
     # Master switch; default on. Set "0" to disable construction.
     # The delayer is a prefill COALESCER: it holds back prefill admission under
