@@ -161,7 +161,9 @@ def k3_worker(cluster, monkeypatch):
 # --- resolution --------------------------------------------------------------
 
 
-def test_kimi_k3_is_a_store_layout_with_its_own_namespace():
+def test_kimi_k3_is_a_store_layout_with_its_own_namespace(monkeypatch):
+    # Drafter pages kept: the upstream codec id (see the k31 endpoints tests).
+    monkeypatch.setenv("OFFLOAD_SKIP_DRAFT_PAGES", "0")
     cfg = parse_mooncake_store_config(_extra())
     check_engine_compatibility(cfg, _k3_config())
     assert mooncake_codec_id(_k3_config()) == KIMI_K3_CODEC_ID

@@ -91,14 +91,44 @@ def _build_replay_pages(
     return pure_page_codec(transfer_tensors.without_slots(), num_blocks)
 
 
+def _kimi_k3_skipped_roles() -> frozenset[str]:
+    """`OFFLOAD_SKIP_DRAFT_PAGES`, as the LMCache tier reads it: a drafter's
+    own paged pool (`draft_kv.DRAFT_OWN_POOL_ROLE`) stays out of the Store.
+    The DSpark window ring is not such a pool: it is per-request state and
+    rides the K3 checkpoint images (`mooncake_store.state_tier`)."""
+    from atom.kv_transfer.offload.dense.connector import skipped_own_pool_roles
+
+    return skipped_own_pool_roles()
+
+
 def _kimi_k3_codec_id() -> str:
+    # A chunk without the draft's rows is a different byte layout: never
+    # share a namespace with a server that stores them.
+    if _kimi_k3_skipped_roles():
+        return KIMI_K3_CODEC_ID + "+skip-draft-pages"
     return KIMI_K3_CODEC_ID
+
+
+def _build_kimi_k3(
+    kv_caches: Any,
+    _transfer_tensors: Any,
+    num_blocks: int | None,
+    permit_per_request_state: bool,
+) -> DenseKVByteCodec:
+    # MLA rows and the DSA index planes (`index_cache` / `index_scale`); the
+    # KDA slots and the window ring are `per_request_state` and skipped.
+    return DenseKVByteCodec(
+        kv_caches,
+        num_blocks=num_blocks,
+        permit_per_request_state=permit_per_request_state,
+        skip_own_pool_roles=_kimi_k3_skipped_roles(),
+    )
 
 
 STORE_LAYOUTS: dict[str, StoreLayout] = {
     "dense": StoreLayout(_dense_codec_id, _build_dense),
     # The dense codec skips the KDA slots the K3 worker's state tier moves.
-    "kimi_k3": StoreLayout(_kimi_k3_codec_id, _build_dense),
+    "kimi_k3": StoreLayout(_kimi_k3_codec_id, _build_kimi_k3),
     "m3": StoreLayout(_m3_codec_id, _build_m3),
     "dsv41": StoreLayout(_replay_codec_id, _build_replay_pages),
 }
