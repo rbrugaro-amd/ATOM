@@ -697,3 +697,28 @@ def test_no_slot_regions_still_skips():
         )
         is True
     )
+
+
+def test_a_pp_stage_without_the_drafter_counts_no_draft_rows_for_a_pool_owning_draft(
+    monkeypatch,
+):
+    """Only the last PP stage builds the drafter; a stage without it must still
+    see that a draft with its own pool (K3.1's ring) adds no MLA rows, or it
+    numbers the peer's index regions past the end."""
+    from atom.model_ops.attentions import aiter_mla
+    from atom.spec_decode import draft_kv
+
+    monkeypatch.setattr(draft_kv, "draft_owns_kv_pool", lambda config: True)
+    builder = object.__new__(aiter_mla.AiterMLAMetadataBuilder)
+    builder.model_runner = SimpleNamespace(
+        config=SimpleNamespace(
+            speculative_config=SimpleNamespace(
+                draft_model_hf_config=SimpleNamespace(num_hidden_layers=5),
+                use_dspark_with_draft=lambda: True,
+            )
+        )
+    )
+
+    assert builder._global_num_draft_layers() == 0
+    monkeypatch.setattr(draft_kv, "draft_owns_kv_pool", lambda config: False)
+    assert builder._global_num_draft_layers() == 5
