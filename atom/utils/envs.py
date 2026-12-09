@@ -1855,6 +1855,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Experimental: run the staging pack and copy legs on one stream.
     "OFFLOAD_SINGLE_STREAM": lambda: _flag_env("OFFLOAD_SINGLE_STREAM"),
+    # Priority of the offload staging side streams (pack and host copy, for
+    # saves and loads): "default" creates them as before, "high" at the
+    # device's greatest stream priority, so a transfer is not queued behind
+    # the forward's work.
+    "ATOM_OFFLOAD_STREAM_PRIORITY": lambda: _choice_env(
+        "ATOM_OFFLOAD_STREAM_PRIORITY", "default", ("default", "high")
+    ),
     # GPU staging buffer size in LMCache chunks, and an upper bound in bytes.
     # Unset derives the size from the KV geometry.
     "OFFLOAD_GPU_STAGING_CHUNKS": lambda: _optional_int_env(
