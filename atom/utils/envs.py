@@ -642,6 +642,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # back to KV cache, and the MXFP4 GEMM + fused routed norm/quant. Only
     # applies when the checkpoint's scheme for those layers is MXFP4 per_1x32.
     "ATOM_K3_ROUTED_MXFP4": lambda: _flag_env("ATOM_K3_ROUTED_MXFP4"),
+    # Kimi-K3 KDA with a BF16 f_b_proj: pass the f_a column slice of the fused
+    # in_proj output to f_b_proj as is instead of copying it to a dense buffer
+    # first -- one [T, head_dim] copy kernel per KDA layer per step. Needs an
+    # aiter whose tgemm densifies A only for backends that cannot take a row
+    # stride (tuned_gemm `_READS_ROW_STRIDED_A`); older aiter fails on FlyDSL rows.
+    "ATOM_K3_KDA_F_A_STRIDED": lambda: _flag_env("ATOM_K3_KDA_F_A_STRIDED"),
     # Kimi-K3 state-tier store: gather a checkpoint image from raw PAGE-unit
     # addresses (`PageUnitGeometryMixin.page_unit_segments`) instead of one
     # tensor view per (unit, MLA row). Same bytes in the same order

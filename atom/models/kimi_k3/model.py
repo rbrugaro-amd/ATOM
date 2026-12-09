@@ -1457,6 +1457,9 @@ class KimiKDAAttention(nn.Module):
         self.fuse_f_a_quant = (
             f_b_type == QuantType.per_Token and f_b_dtype == dtypes.fp8
         )
+        # Unquantized f_b_proj: hand it the f_a column slice in place
+        # (ATOM_K3_KDA_F_A_STRIDED). Read once here, not in the traced forward.
+        self.f_a_strided = envs.ATOM_K3_KDA_F_A_STRIDED and not self.fuse_f_a_quant
         self._split_in_proj = False
         self._in_proj_views = None
 
@@ -1692,6 +1695,12 @@ class KimiKDAAttention(nn.Module):
 
             f_a, f_a_scale = strided_per_token_quant(f_a_view, dtypes.fp8)
             gate = self.f_b_proj(f_a, x_scale=f_a_scale)
+        elif getattr(self, "f_a_strided", False):
+            # The BF16 GEMM reads the slice with the fused row stride as its
+            # leading dimension (hipBLASLt / Torch / Triton); aiter's tgemm
+            # makes the dense copy itself for a backend that cannot (FlyDSL,
+            # skinny, asm), so the copy below runs only where it is needed.
+            gate = self.f_b_proj(f_a_view)
         else:
             # Not .contiguous(): it returns a one-row view as is (size-1 dims
             # ignore strides), handing the GEMM the fused row stride, which
@@ -2033,6 +2042,12 @@ class KimiKDAAttention(nn.Module):
 
             f_a, f_a_scale = strided_per_token_quant(f_a_view, dtypes.fp8)
             gate = self.f_b_proj(f_a, x_scale=f_a_scale)
+        elif getattr(self, "f_a_strided", False):
+            # The BF16 GEMM reads the slice with the fused row stride as its
+            # leading dimension (hipBLASLt / Torch / Triton); aiter's tgemm
+            # makes the dense copy itself for a backend that cannot (FlyDSL,
+            # skinny, asm), so the copy below runs only where it is needed.
+            gate = self.f_b_proj(f_a_view)
         else:
             # Not .contiguous(): it returns a one-row view as is (size-1 dims
             # ignore strides), handing the GEMM the fused row stride, which
