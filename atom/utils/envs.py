@@ -133,6 +133,15 @@ def _int_env(name: str, default: int) -> int:
     return default if value is None else value
 
 
+def _choice_env(name: str, default: str, choices: tuple[str, ...]) -> str:
+    """Unset or empty reads as ``default``; anything else must be one of
+    ``choices`` (case-insensitive). A typo raises rather than falling back."""
+    value = os.getenv(name, "").strip().lower() or default
+    if value not in choices:
+        raise ValueError(f"{name} must be one of {choices}, got {value!r}")
+    return value
+
+
 def _int_env_or_default(name: str, default: int) -> int:
     raw = os.getenv(name)
     if raw is None or raw == "":
@@ -1754,6 +1763,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Experimental: run the staging pack and copy legs on one stream.
     "OFFLOAD_SINGLE_STREAM": lambda: _flag_env("OFFLOAD_SINGLE_STREAM"),
+    # Priority of the offload staging side streams (pack and host copy, for
+    # saves and loads): "default" creates them as before, "high" at the
+    # device's greatest stream priority, so a transfer is not queued behind
+    # the forward's work.
+    "ATOM_OFFLOAD_STREAM_PRIORITY": lambda: _choice_env(
+        "ATOM_OFFLOAD_STREAM_PRIORITY", "default", ("default", "high")
+    ),
     # GPU staging buffer size in LMCache chunks, and an upper bound in bytes.
     # Unset derives the size from the KV geometry.
     "OFFLOAD_GPU_STAGING_CHUNKS": lambda: _optional_int_env(

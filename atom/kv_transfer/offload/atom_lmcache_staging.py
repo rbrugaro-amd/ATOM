@@ -5,11 +5,36 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import torch
+
+from atom.utils import envs
+
+logger = logging.getLogger("atom")
+
+
+def offload_stream_priority() -> int | None:
+    """The priority to create the offload side streams at; None keeps the
+    runtime default (``ATOM_OFFLOAD_STREAM_PRIORITY``).
+
+    "high" is the device's greatest priority. ``priority_range()`` returns
+    (least, greatest), and a numerically lower value is a higher priority.
+    """
+    if envs.ATOM_OFFLOAD_STREAM_PRIORITY != "high":
+        return None
+    return int(torch.cuda.Stream.priority_range()[1])
+
+
+def new_offload_side_stream(priority: int | None) -> torch.cuda.Stream:
+    """A staging side stream on the current device. ``priority=None`` creates
+    it exactly as before the knob existed, so the default is unchanged."""
+    if priority is None:
+        return torch.cuda.Stream()
+    return torch.cuda.Stream(priority=priority)
 
 
 def memory_object_as_uint8(memory_obj: Any, nbytes: int) -> torch.Tensor:
@@ -79,9 +104,21 @@ class _ThreadTransferState:
             compute_stream_provider() if use_cuda and compute_stream_provider else None
         )
         if use_cuda and self._pinned_stream is None:
+            # Side streams at the default priority can share a hardware queue
+            # with the forward and then wait behind every step already queued
+            # on it; ATOM_OFFLOAD_STREAM_PRIORITY=high creates them at the
+            # device's greatest priority instead.
             with torch.cuda.device(device):
-                self._pack_stream = torch.cuda.Stream()
-                self._copy_stream = torch.cuda.Stream()
+                priority = offload_stream_priority()
+                self._pack_stream = new_offload_side_stream(priority)
+                self._copy_stream = new_offload_side_stream(priority)
+            if priority is not None:
+                logger.info(
+                    "ATOM offload: staging side streams on %s at priority %d "
+                    "(ATOM_OFFLOAD_STREAM_PRIORITY=high)",
+                    device,
+                    priority,
+                )
         self.staging_buffer = _StagingBuffer(use_cuda)
 
     def begin_transfer(self) -> None:

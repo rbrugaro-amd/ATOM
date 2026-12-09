@@ -1608,6 +1608,8 @@ staging. Dense and DSV4 instantiate this shared adapter directly.
 Small but load-bearing. `_ThreadTransferState` lazily creates, per thread, the two
 CUDA streams (`pack_stream`, `copy_stream`) and a `_StagingBuffer` holding the
 device tensor plus `ready`/`free` CUDA events that gate the pipeline hand-off.
+`ATOM_OFFLOAD_STREAM_PRIORITY=high` creates both streams at the device's greatest
+priority (`offload_stream_priority`).
 The `OFFLOAD_*` knobs are parsed in `atom/utils/envs.py` like every other ATOM
 env var. This per-thread isolation is exactly why load and save never contend.
 
@@ -1706,6 +1708,7 @@ Connector-specific tuning (env):
 | `OFFLOAD_GPU_STAGING_CHUNKS` | 48 MiB worth, clamped to `[2, 64]` | Chunks per bounded GPU staging buffer. Unset, the count is derived from a byte target so geometries with different bytes-per-chunk get the same buffer size. Sizes **each** buffer — load and save own separate ones, so resident HBM ≈ `(OFFLOAD_LOAD_WORKERS + OFFLOAD_COPY_WORKERS) × chunks × chunk_bytes`. |
 | `OFFLOAD_GPU_STAGING_MAX_BYTES` | — (48 MiB for `mooncake_store`) | Hard cap on staging bytes (clamps the chunk count). |
 | `OFFLOAD_RELEASE_GPU_STAGING_AFTER_TRANSFER` | 0 | Free the staging buffer after each transfer (lower idle HBM, higher churn). |
+| `ATOM_OFFLOAD_STREAM_PRIORITY` | `default` | `high` creates every thread's staging side streams (pack and host copy, save and load) at the device's greatest stream priority, so a transfer is not queued behind forward work that shares its hardware queue. `default` keeps the runtime default priority. |
 | `OFFLOAD_SLOT_STAGING_SLOTS` | 1 | DSV4 only: number of persistent full-SLOT GPU staging rows. Must be at least 1; HBM cost is this value × `slot_bytes`. |
 | `OFFLOAD_PUBLICATION_TIMEOUT_S` | 5.0 | Finite, nonnegative maximum wait after PAGE or AOS1 submission for session visibility. `0` performs exactly one immediate probe. |
 | `OFFLOAD_PUBLICATION_POLL_INTERVAL_S` | 0.01 | Finite, positive sleep interval between visibility probes; prevents busy-spinning. |
