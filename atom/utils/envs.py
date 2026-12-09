@@ -648,6 +648,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # aiter whose tgemm densifies A only for backends that cannot take a row
     # stride (tuned_gemm `_READS_ROW_STRIDED_A`); older aiter fails on FlyDSL rows.
     "ATOM_K3_KDA_F_A_STRIDED": lambda: _flag_env("ATOM_K3_KDA_F_A_STRIDED"),
+    # Kimi-K3.1 DSpark window ring: prepare the draft block's ring slots, tag
+    # clear, window availability and page tables in one Triton launch
+    # (`dspark_window_ring_triton`) instead of ~35 eager int64 torch kernels
+    # per decode step. Same values.
+    "ATOM_K3_DSPARK_FUSED_RING_PREP": lambda: _flag_env(
+        "ATOM_K3_DSPARK_FUSED_RING_PREP"
+    ),
     # Kimi-K3 state-tier store: gather a checkpoint image from raw PAGE-unit
     # addresses (`PageUnitGeometryMixin.page_unit_segments`) instead of one
     # tensor view per (unit, MLA row). Same bytes in the same order

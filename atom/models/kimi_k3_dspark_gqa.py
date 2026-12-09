@@ -737,6 +737,10 @@ class KimiK3DSparkGQASWA(KimiK3DSparkGQA):
             )
 
     def _build_block_attn(self, atom_config, attn):
+        from atom.utils import envs
+
+        # Read once here, not per step.
+        self._fused_ring_prep = envs.ATOM_K3_DSPARK_FUSED_RING_PREP
         ring = self.window_ring = dspark_window_ring(atom_config)
         window = int(self.config.sliding_window)
         built = (len(self.layers), attn.num_kv_heads, attn.head_dim, window)
@@ -776,6 +780,27 @@ class KimiK3DSparkGQASWA(KimiK3DSparkGQA):
         cleared (a block row is not a context row), and every row's window cut
         to what its request's ring holds (`ring_window_avail`)."""
         ring = self.window_ring
+        if getattr(self, "_fused_ring_prep", False):
+            from atom.spec_decode.dspark_window_ring_triton import (
+                prepare_ring_block_fused,
+            )
+
+            attn = self._block_attn
+            prepare_ring_block_fused(
+                row_slots,
+                anchors,
+                block_positions,
+                slots,
+                scheduled_bs,
+                tag_store,
+                ring.ring_tokens,
+                ring.window,
+                attn.block_size,
+                ring.pages,
+                attn._row_tables,
+                attn._row_lens,
+            )
+            return
         ring_block_slots(
             row_slots, block_positions, scheduled_bs, ring.ring_tokens, slots
         )
