@@ -2752,6 +2752,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         seq_offsets = np.zeros(bs + 1, dtype=np.int64)
         np.cumsum(cached_lens, out=seq_offsets[1:])
 
+        if envs.ATOM_MLA_CHUNK_META_ONE_UPLOAD:
+            return self._chunk_meta_one_upload(
+                bs, num_chunks, chunk_size, total_cached, seq_offsets, global_slots
+            )
+
         kv_indptr_list: list[torch.Tensor] = []
         kv_indices_list: list[torch.Tensor] = []
         cu_seqlens_k_list: list[torch.Tensor] = []
@@ -2784,6 +2789,57 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             cu_seqlens_k=cu_seqlens_k_list,
             total_tokens=total_tokens_list,
             max_seqlen_k=max_seqlen_k_list,
+            num_chunks=num_chunks,
+            k_workspace=self.k_chunk_workspace,
+            v_workspace=self.v_chunk_workspace,
+        )
+
+    def _chunk_meta_one_upload(
+        self,
+        bs: int,
+        num_chunks: int,
+        chunk_size: int,
+        total_cached: int,
+        seq_offsets: np.ndarray,  # [bs + 1] int64
+        global_slots: np.ndarray,  # [total_cached] int32
+    ) -> MLAChunkContextMetadata:
+        """`_build_mla_chunk_meta`'s per-chunk tensors from ONE pinned upload
+        (``ATOM_MLA_CHUNK_META_ONE_UPLOAD``), as the shuffled variant does.
+
+        The per-chunk loop uploads each chunk's ``cu`` ([bs + 1] int32: 8 bytes
+        at bs=1) and slot slice separately, through `upload_numpy`'s pageable
+        route. A pageable H2D waits for the stream to drain, so on a stage whose
+        GPU queue runs a step ahead every one of those uploads stalls the host
+        for the queue's length: 24 per step at long context, 0.2-0.8 ms each on
+        the K3.1 PP8 prefill (pp4/pp6). Here every chunk's ``cu`` and the whole
+        slot list go out as one pinned, non-blocking copy; the per-chunk
+        tensors are views of it. Same values, same dtypes.
+        """
+        starts = np.arange(num_chunks, dtype=np.int64) * chunk_size
+        ends = np.minimum(starts + chunk_size, total_cached)
+        seq_lo = np.clip(seq_offsets[None, :bs], starts[:, None], ends[:, None])
+        seq_hi = np.clip(seq_offsets[None, 1 : bs + 1], starts[:, None], ends[:, None])
+        lens = (seq_hi - seq_lo).astype(np.int32)  # [num_chunks, bs]
+        width = bs + 1
+        # The slot list starts 64-byte aligned, as a fresh upload would.
+        off = -(-(num_chunks * width) // 16) * 16
+        packed = np.zeros(off + total_cached, dtype=np.int32)
+        cu = packed[: num_chunks * width].reshape(num_chunks, width)
+        np.cumsum(lens, axis=1, out=cu[:, 1:])
+        packed[off:] = global_slots
+        host = torch.from_numpy(packed)
+        if torch.device(self.device).type == "cuda":
+            host = host.pin_memory()
+        packed_gpu = host.to(self.device, non_blocking=True)
+        cu_gpu = packed_gpu[: num_chunks * width].view(num_chunks, width)
+        slots_gpu = packed_gpu[off:]
+        kv_indptr_list = list(cu_gpu.unbind(0))
+        return MLAChunkContextMetadata(
+            kv_indptr=kv_indptr_list,
+            kv_indices=[slots_gpu[int(a) : int(b)] for a, b in zip(starts, ends)],
+            cu_seqlens_k=kv_indptr_list,  # same tensors, as the per-chunk path
+            total_tokens=cu[:, -1].tolist(),
+            max_seqlen_k=lens.max(axis=1, initial=0).tolist(),
             num_chunks=num_chunks,
             k_workspace=self.k_chunk_workspace,
             v_workspace=self.v_chunk_workspace,

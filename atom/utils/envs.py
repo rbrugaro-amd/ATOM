@@ -640,6 +640,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # back to KV cache, and the MXFP4 GEMM + fused routed norm/quant. Only
     # applies when the checkpoint's scheme for those layers is MXFP4 per_1x32.
     "ATOM_K3_ROUTED_MXFP4": lambda: _flag_env("ATOM_K3_ROUTED_MXFP4"),
+    # MLA chunked-context prefill metadata (`_build_mla_chunk_meta`): upload
+    # every chunk's cu_seqlens and the whole slot list as ONE pinned
+    # non-blocking copy instead of two pageable uploads per chunk, each of
+    # which waits for the stream to drain (8-byte H2D stalls on busy PP stages).
+    "ATOM_MLA_CHUNK_META_ONE_UPLOAD": lambda: _flag_env(
+        "ATOM_MLA_CHUNK_META_ONE_UPLOAD"
+    ),
     # Kimi-K3 state-tier store: gather a checkpoint image from raw PAGE-unit
     # addresses (`PageUnitGeometryMixin.page_unit_segments`) instead of one
     # tensor view per (unit, MLA row). Same bytes in the same order
