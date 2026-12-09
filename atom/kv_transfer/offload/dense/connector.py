@@ -393,7 +393,7 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                 "gpu_staging_chunk_bytes=%d gpu_staging_buffer_chunks=%d "
                 "gpu_staging_buffer_bytes=%d total_bytes=%d "
                 "pack_ms=%.2f copy_ms=%.2f sync_ms=%.2f "
-                "transfer_ms=%.2f effective_gbps=%.2f "
+                "transfer_ms=%.2f effective_gbps=%.2f queue_ms=%.2f "
                 "retrieve_ms=%.2f total_ms=%.2f",
                 getattr(self, "_rank", "?"),
                 req.req_id,
@@ -414,6 +414,7 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                 float(transfer_stats.get("sync_ms", 0.0)),
                 float(transfer_stats.get("transfer_ms", 0.0)),
                 float(transfer_stats.get("effective_gbps", 0.0)),
+                float(transfer_stats.get("queue_ms", 0.0)),
                 retrieve_ms,
                 total_ms,
             )
@@ -471,7 +472,7 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                 "gpu_staging_buffer_chunks=%d gpu_staging_buffer_bytes=%d "
                 "total_bytes=%d producer_fenced=%d pack_ms=%.2f copy_ms=%.2f "
                 "sync_ms=%.2f transfer_ms=%.2f effective_gbps=%.2f "
-                "store_ms=%.2f total_ms=%.2f",
+                "queue_ms=%.2f store_ms=%.2f total_ms=%.2f",
                 getattr(self, "_rank", "?"),
                 req.req_id,
                 len(toks),
@@ -490,6 +491,7 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                 float(transfer_stats.get("sync_ms", 0.0)),
                 float(transfer_stats.get("transfer_ms", 0.0)),
                 float(transfer_stats.get("effective_gbps", 0.0)),
+                float(transfer_stats.get("queue_ms", 0.0)),
                 store_ms,
                 total_ms,
             )

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -152,6 +153,79 @@ class _PipelineStage:
     run: Callable[[Any, torch.Tensor], None]
 
 
+class StagingTimer:
+    """GPU-event timing of one staged transfer, for ``OFFLOAD_PROFILE``.
+
+    Only records events while the transfer is enqueued and reads them in
+    `summary`, which the caller invokes after the transfer's final host fence:
+    every event was recorded before that fence's completion event on a stream
+    the fence orders after, so reading them never waits. A transfer without a
+    timer records nothing.
+
+    ``begin`` marks the first work of the transfer on its first stream (after
+    any producer wait is enqueued, before the block-ID upload); ``end`` the last
+    work, right before the final fence. Per staging group, ``stage`` brackets
+    each leg's GPU work. The host side times the final fence wait and the span
+    from ``begin`` to the fence's return, so the time the first work sat queued
+    before the GPU started it is that span minus the GPU span.
+    """
+
+    def __init__(self) -> None:
+        self._begin = None
+        self._end = None
+        self._legs: dict[str, list[tuple[Any, Any]]] = {"a": [], "b": []}
+        self._t_begin = 0.0
+        self._t_fence0 = 0.0
+        self._t_fence1 = 0.0
+
+    @staticmethod
+    def _event(stream):
+        event = torch.cuda.Event(enable_timing=True)
+        event.record(stream)
+        return event
+
+    def begin(self, stream) -> None:
+        self._t_begin = time.perf_counter()
+        self._begin = self._event(stream)
+
+    def stage_start(self, stream):
+        return self._event(stream)
+
+    def stage_end(self, leg: str, stream, start) -> None:
+        self._legs[leg].append((start, self._event(stream)))
+
+    def end(self, stream) -> None:
+        if self._begin is None:
+            self.begin(stream)
+        self._end = self._event(stream)
+        self._t_fence0 = time.perf_counter()
+
+    def fenced(self) -> None:
+        self._t_fence1 = time.perf_counter()
+
+    def summary(self, total_bytes: int, *, leg_names: dict[str, str]) -> dict:
+        """Milliseconds per leg (summed over groups, keyed by ``leg_names``),
+        the GPU span, the final fence wait and the queue wait. Call only after
+        the final fence returned."""
+        if self._begin is None or self._end is None or not self._t_fence1:
+            return {}
+        out = {
+            leg_names[leg]: sum(start.elapsed_time(stop) for start, stop in pairs)
+            for leg, pairs in self._legs.items()
+        }
+        transfer_ms = self._begin.elapsed_time(self._end)
+        wall_ms = (self._t_fence1 - self._t_begin) * 1000
+        out.update(
+            transfer_ms=transfer_ms,
+            sync_ms=(self._t_fence1 - self._t_fence0) * 1000,
+            queue_ms=max(0.0, wall_ms - transfer_ms),
+            effective_gbps=(
+                total_bytes / (transfer_ms * 1e6) if transfer_ms > 0 else 0.0
+            ),
+        )
+        return out
+
+
 def fence_submitted_work(stream) -> None:
     """Wait for this submission point without draining later forward work.
 
@@ -176,12 +250,14 @@ def run_staged_pipeline(
         Callable[[_StagingBuffer, _PipelineStage, _PipelineStage], bool] | None
     ) = None,
     stage_b_enqueued: Callable[[Any, Any], None] | None = None,
+    timer: StagingTimer | None = None,
 ) -> None:
     """Drive a two-stream staging pipeline with explicit recovery ownership.
 
     ``recover_buffer`` runs after any stage error and returns whether both
     streams were fenced successfully. An unfenced buffer is never released;
-    the caller can quarantine it from the recovery callback.
+    the caller can quarantine it from the recovery callback. ``timer``, if
+    given, gets each leg's GPU events and the final fence's host time.
     """
 
     staging_buffer = state.staging_buffer
@@ -206,12 +282,18 @@ def run_staged_pipeline(
                 # running and then let this side stream overwrite it early.
                 device_buf = ensure_buffer(staging_buffer, group_nbytes(group))
                 used_buffer = True
+                start = None if timer is None else timer.stage_start(stage_a.stream)
                 stage_a.run(group, device_buf)
+                if timer is not None:
+                    timer.stage_end("a", stage_a.stream, start)
             if fenced:
                 staging_buffer.ready_event.record(stage_a.stream)
                 stage_b.stream.wait_event(staging_buffer.ready_event)
             with state.stream_ctx(stage_b.stream):
+                start = None if timer is None else timer.stage_start(stage_b.stream)
                 stage_b.run(group, device_buf)
+                if timer is not None:
+                    timer.stage_end("b", stage_b.stream, start)
             if fenced:
                 staging_buffer.free_event.record(stage_b.stream)
                 # Only ever true when an event was actually recorded: a stale
@@ -219,7 +301,11 @@ def run_staged_pipeline(
                 staging_buffer.free_event_valid = True
             if stage_b_enqueued is not None:
                 stage_b_enqueued(group, stage_b.stream)
+        if timer is not None:
+            timer.end(stage_b.stream)
         fence_submitted_work(stage_b.stream)
+        if timer is not None:
+            timer.fenced()
     except Exception:
         buffer_safe_to_release = bool(
             recover_buffer is not None
