@@ -13,6 +13,31 @@ import triton.language as tl
 
 PAD_SLOT_ID = -1
 
+_DEFAULT_PREFILL_TILE = (8, 256)
+
+
+def prefill_tile() -> tuple[int, int]:
+    """(BLOCK_M, BLOCK_N) of the varlen prefill kernel and its program map:
+    ``ATOM_CAUSAL_CONV1D_TILE`` as "<BLOCK_M>x<BLOCK_N>" (default 8x256). The
+    output is the same bits for every tile; on MI355X the K3.1 KDA shape (36864
+    channels, 8K tokens) runs 598 us at 8x256 and 453 us at 32x512."""
+    from atom.utils import envs
+
+    spec = envs.ATOM_CAUSAL_CONV1D_TILE
+    if not spec:
+        return _DEFAULT_PREFILL_TILE
+    try:
+        block_m, block_n = (int(v) for v in spec.lower().split("x"))
+    except ValueError:
+        raise ValueError(
+            f"ATOM_CAUSAL_CONV1D_TILE={spec!r}: expected <BLOCK_M>x<BLOCK_N>, e.g. 32x512"
+        ) from None
+    if block_m not in (8, 16, 32, 64) or block_n not in (128, 256, 512, 1024):
+        raise ValueError(
+            f"ATOM_CAUSAL_CONV1D_TILE={spec!r}: BLOCK_M in 8/16/32/64, BLOCK_N in 128..1024"
+        )
+    return block_m, block_n
+
 
 @triton.jit
 def _causal_conv1d_metadata_kernel(
@@ -66,7 +91,7 @@ def compute_causal_conv1d_metadata(query_start_loc_p: torch.Tensor, num_tokens: 
     surplus programs read PAD_SLOT_ID and return at once. `causal_conv1d_fn`
     rebuilds the map if `num_tokens` is below the width of its `x`.
     """
-    BLOCK_M = 8  # must match causal_conv1d_fn's BLOCK_M
+    BLOCK_M = prefill_tile()[0]  # must match causal_conv1d_fn's BLOCK_M
     num_seqs = query_start_loc_p.numel() - 1
     num_programs = triton.cdiv(num_tokens, BLOCK_M) + num_seqs
     out = torch.empty(
@@ -688,8 +713,13 @@ def causal_conv1d_fn(
     # the caller cannot get wrong. A precomputed map built for fewer tokens (or
     # none at all) is rebuilt from it; vLLM's maps carry an exact `tot` and no
     # "num_tokens", and are used as given.
+    BLOCK_M, BLOCK_N = prefill_tile()
     nums_dict = None if metadata is None else metadata.nums_dict
-    if nums_dict is None or nums_dict[8].get("num_tokens", x.shape[1]) < x.shape[1]:
+    if (
+        nums_dict is None
+        or BLOCK_M not in nums_dict
+        or nums_dict[BLOCK_M].get("num_tokens", x.shape[1]) < x.shape[1]
+    ):
         nums_dict, batch_ptr, token_chunk_offset_ptr = compute_causal_conv1d_metadata(
             query_start_loc, x.shape[1]
         )
@@ -723,7 +753,15 @@ def causal_conv1d_fn(
     key_dim_stride = key.stride(1)
     value_dim_stride = value.stride(1)
 
-    BLOCK_M = 8
+    # Each BLOCK_N slice must fall inside one of q / k / v (checked for a
+    # requested tile; the default launch is unchanged).
+    if (BLOCK_M, BLOCK_N) != _DEFAULT_PREFILL_TILE and (
+        k_dim_size % BLOCK_N or v_dim_size % BLOCK_N
+    ):
+        raise ValueError(
+            f"ATOM_CAUSAL_CONV1D_TILE: BLOCK_N={BLOCK_N} must divide "
+            f"k_dim_size={k_dim_size} and v_dim_size={v_dim_size}"
+        )
     if conv_states is not None:
         # extensions to support vLLM:
         # 1. conv_states is used to replaced initial_states
@@ -767,6 +805,11 @@ def causal_conv1d_fn(
             ) == 0, "The mamba block size needs to be divisible by the BLOCK_M"
         else:
             block_size_to_align = BLOCK_M
+    if block_size_to_align and block_size_to_align % BLOCK_M:
+        raise ValueError(
+            f"block_size_to_align={block_size_to_align} is not a multiple of "
+            f"BLOCK_M={BLOCK_M} (ATOM_CAUSAL_CONV1D_TILE)"
+        )
 
     def grid(META):
         # The kernel takes `batch_ptr` / `token_chunk_offset_ptr` directly;
@@ -832,7 +875,7 @@ def causal_conv1d_fn(
         NP2_STATELEN=np2_statelen,
         # launch_cooperative_grid=True
         BLOCK_M=BLOCK_M,
-        BLOCK_N=256,
+        BLOCK_N=BLOCK_N,
         num_stages=2,
     )
     return query, key, value

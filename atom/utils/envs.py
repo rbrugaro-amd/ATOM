@@ -808,6 +808,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (~1.4 ms a step at 8K rows). 1: rows dealt XCD-major (the workgroups of an
     # XCD run consecutive tokens together, for L2 reuse of shared top-k keys);
     # 2: consecutive runs per workgroup, as aiter deals them; 0: aiter (default).
+    # Tile "<BLOCK_M>x<BLOCK_N>" of the varlen prefill causal_conv1d kernel (KDA / GDN
+    # short conv) and its program map; "" keeps 8x256. Same output bits for any tile;
+    # 32x512 is 24% faster on the K3.1 KDA prefill shape (MI355X).
+    "ATOM_CAUSAL_CONV1D_TILE": lambda: os.getenv("ATOM_CAUSAL_CONV1D_TILE", ""),
     "ATOM_MLA_PREFILL_DEVICE_PLAN": lambda: int(
         os.getenv("ATOM_MLA_PREFILL_DEVICE_PLAN", "0")
     ),
