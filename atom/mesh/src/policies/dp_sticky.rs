@@ -722,6 +722,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn subagents_of_an_unseen_parent_share_the_first_ones_worker() {
+        let policy = SessionAffinityPolicy::dp_sticky();
+        let ranks = dp_workers();
+
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("other-1")).await,
+            (Some(0), "new")
+        );
+        // The parent has sent no request yet: the first subagent goes to the rank
+        // with the fewest sessions and reserves its parent there.
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child-1", "parent")).await,
+            (Some(1), "new")
+        );
+        // A sibling inherits the reservation as it would a bound parent's rank.
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child-2", "parent")).await,
+            (Some(1), "inherit")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("other-2")).await,
+            (Some(0), "new")
+        );
+        // The parent's first request joins its subagents, and is pinned there.
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("parent")).await,
+            (Some(1), "inherit")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("parent")).await,
+            (Some(1), "hit")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reservation_is_not_a_live_session() {
+        let policy = SessionAffinityPolicy::dp_sticky();
+        let ranks = dp_workers();
+
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child", "parent")).await,
+            (Some(0), "new")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("other-1")).await,
+            (Some(1), "new")
+        );
+        // Each rank holds one session; counting the parent's reservation on rank 0
+        // would send this one to rank 1.
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("other-2")).await,
+            (Some(0), "new")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reserved_parent_over_the_session_bound_is_placed_as_new() {
+        let policy = SessionAffinityPolicy::dp_sticky();
+        let ranks = dp_workers();
+
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child-1", "parent")).await,
+            (Some(0), "new")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child-2", "parent")).await,
+            (Some(0), "inherit")
+        );
+        // Rank 0 holds 2 sessions, rank 1 none: 2 > 0 + 1, so the parent is placed
+        // as new, and its binding replaces the reservation.
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("parent")).await,
+            (Some(1), "new")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child-3", "parent")).await,
+            (Some(1), "inherit")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_reservation_is_made_again() {
+        let policy = SessionAffinityPolicy::dp_sticky();
+        let ranks = dp_workers();
+
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child-1", "parent")).await,
+            (Some(0), "new")
+        );
+        expire(&policy, "parent");
+        // The expired reservation is not inherited; the next subagent reserves
+        // its own rank for the parent.
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child-2", "parent")).await,
+            (Some(1), "new")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child-3", "parent")).await,
+            (Some(1), "inherit")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("parent")).await,
+            (Some(1), "inherit")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_known_parent_is_not_reserved_again() {
+        let policy = SessionAffinityPolicy::dp_sticky();
+        let ranks = dp_workers();
+
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("parent")).await,
+            (Some(0), "new")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child-1", "parent")).await,
+            (Some(0), "inherit")
+        );
+        // Over the bound, the subagent is placed as new; the parent stays bound to
+        // rank 0 and is not moved to its subagent's rank.
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child-2", "parent")).await,
+            (Some(1), "new")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("parent")).await,
+            (Some(0), "hit")
+        );
+    }
+
+    #[tokio::test]
     async fn parent_header_does_not_move_an_established_session() {
         let policy = SessionAffinityPolicy::dp_sticky();
         let ranks = dp_workers();

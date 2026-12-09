@@ -14,6 +14,14 @@
 //! worker holds more live sessions than the fewest any usable candidate holds
 //! plus a slack of `max(1, 10% of the mean)`; then the inner policy places it
 //! as `new`.
+//!
+//! A subagent can also arrive before its parent session has sent a request
+//! (a replay that starts in the middle of an agent's turn, or a router
+//! restart). The inner policy places it, and the table reserves the parent's
+//! key on the same worker: the parent's later siblings inherit that worker
+//! like a bound parent's, and the parent's own first request goes there too
+//! (`inherit`), so the agent's tree shares one prefix cache. A reservation is
+//! not a live session, and the session bound applies to it as to a binding.
 
 use std::{
     collections::HashMap,
@@ -67,6 +75,10 @@ struct StickyAssignment {
     /// Workers the session's requests failed on since its last hit. Placing
     /// it again leaves them out while another worker is healthy.
     avoid: Vec<WorkerIdentity>,
+    /// The binding is a reservation a subagent made for its parent before the
+    /// parent sent a request: subagents inherit it, the parent's first request
+    /// is placed on it as `inherit`, and it is not a live session.
+    reserved: bool,
 }
 
 /// What the table holds for a session when a request arrives.
@@ -110,6 +122,13 @@ impl SessionTable {
                 avoid: Vec::new(),
             };
         };
+        // A reservation is not a binding: the session's first request is new.
+        if assignment.reserved {
+            return Lookup::Miss {
+                result: AFFINITY_NEW,
+                avoid: Vec::new(),
+            };
+        }
         if self.is_expired(&assignment, now) {
             return Lookup::Miss {
                 result: AFFINITY_EXPIRED,
@@ -130,9 +149,9 @@ impl SessionTable {
         Lookup::Hit(index)
     }
 
-    /// The usable worker index `key` is bound to, without touching the
-    /// binding: not idle for too long, no request failed since it was placed,
-    /// and its worker is among `workers` and usable.
+    /// The usable worker index `key` is bound or reserved to, without
+    /// touching the binding: not idle for too long, no request failed since it
+    /// was placed, and its worker is among `workers` and usable.
     fn bound_index(&self, key: &str, workers: &[Arc<dyn Worker>], now: Instant) -> Option<usize> {
         let assignment = self.assignments.get(key)?;
         if self.is_expired(&assignment, now) || assignment.failed {
@@ -151,6 +170,7 @@ impl SessionTable {
             entry.last_access = now;
             entry.reassigned = reassigned;
             entry.failed = false;
+            entry.reserved = false;
             return;
         }
         self.assignments.insert(
@@ -162,8 +182,34 @@ impl SessionTable {
                 reassigned,
                 failed: false,
                 avoid: Vec::new(),
+                reserved: false,
             },
         );
+    }
+
+    /// Reserve `key` on `worker` for a session that has sent no request yet,
+    /// unless `key` holds a binding or a reservation that has not expired.
+    fn reserve(&self, key: &str, worker: WorkerIdentity, now: Instant) {
+        let reservation = || StickyAssignment {
+            worker: worker.clone(),
+            last_access: now,
+            dispatched: None,
+            reassigned: None,
+            failed: false,
+            avoid: Vec::new(),
+            reserved: true,
+        };
+        match self.assignments.entry(key.to_string()) {
+            dashmap::mapref::entry::Entry::Vacant(vacant) => {
+                vacant.insert(reservation());
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
+                let stale = occupied.get().reserved && self.is_expired(occupied.get(), now);
+                if stale {
+                    *occupied.get_mut() = reservation();
+                }
+            }
+        }
     }
 
     /// Release `key`'s binding after a request failed on `worker`, if it is the
@@ -203,7 +249,7 @@ impl SessionTable {
     fn counts_for(&self, workers: &[Arc<dyn Worker>], now: Instant) -> Vec<usize> {
         let mut live: HashMap<WorkerIdentity, usize> = HashMap::new();
         for entry in self.assignments.iter() {
-            if !self.is_expired(&entry, now) {
+            if !entry.reserved && !self.is_expired(&entry, now) {
                 *live.entry(entry.worker.clone()).or_insert(0) += 1;
             }
         }
@@ -295,6 +341,52 @@ impl SessionAffinityPolicy {
     ) -> Option<usize> {
         let parent = extract_parent_session_id(headers)?;
         let index = self.table.bound_index(parent, workers, now)?;
+        self.within_session_bound(workers, index, now)
+    }
+
+    /// The worker a new session inherits: the one a subagent reserved for it,
+    /// else its parent session's (see [`Self::parent_index`]), within the same
+    /// live-session bound.
+    fn inherited_index(
+        &self,
+        key: &str,
+        headers: Option<&http::HeaderMap>,
+        workers: &[Arc<dyn Worker>],
+        now: Instant,
+    ) -> Option<usize> {
+        if let Some(index) = self.table.bound_index(key, workers, now) {
+            return self.within_session_bound(workers, index, now);
+        }
+        self.parent_index(headers, workers, now)
+    }
+
+    /// After the inner policy placed new session `key` on `worker`, reserve
+    /// its parent's key there when the parent names another session the table
+    /// has never seen, so the parent's other subagents and its own first
+    /// request land on the same worker.
+    fn reserve_parent(
+        &self,
+        key: &str,
+        headers: Option<&http::HeaderMap>,
+        worker: &Arc<dyn Worker>,
+        now: Instant,
+    ) {
+        let Some(parent) = extract_parent_session_id(headers) else {
+            return;
+        };
+        if parent != key {
+            self.table.reserve(parent, WorkerIdentity::from_worker(worker), now);
+        }
+    }
+
+    /// `index` when its worker holds at most the fewest live sessions of any
+    /// usable candidate plus `max(1, 10% of their mean)`.
+    fn within_session_bound(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        index: usize,
+        now: Instant,
+    ) -> Option<usize> {
         let counts = self.table.counts_for(workers, now);
         let usable: Vec<usize> = (0..workers.len())
             .filter(|&candidate| workers[candidate].is_available())
@@ -396,8 +488,9 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         match self.table.lookup(key, workers, now) {
             Lookup::Hit(index) => Self::hit(index),
             Lookup::Miss { result, avoid } => {
-                if result == AFFINITY_NEW && self.profile.inherit_parent {
-                    if let Some(index) = self.parent_index(info.headers, workers, now) {
+                let inherits = result == AFFINITY_NEW && self.profile.inherit_parent;
+                if inherits {
+                    if let Some(index) = self.inherited_index(key, info.headers, workers, now) {
                         self.table.bind(
                             key,
                             WorkerIdentity::from_worker(&workers[index]),
@@ -407,7 +500,13 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
                         return (Some(index), RouteDecision::branch(AFFINITY_INHERIT));
                     }
                 }
-                self.place(key, workers, info, now, result, &avoid).await
+                let placed = self.place(key, workers, info, now, result, &avoid).await;
+                if inherits {
+                    if let Some(index) = placed.0 {
+                        self.reserve_parent(key, info.headers, &workers[index], now);
+                    }
+                }
+                placed
             }
         }
     }

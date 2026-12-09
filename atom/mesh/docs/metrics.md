@@ -158,6 +158,12 @@ to a worker (URL and DP rank) in router memory:
   fewest live sessions of any usable candidate plus `max(1, 10% of their
   mean)`; a parent's worker above that bound places the subagent as `new`, so
   an agent with many subagents does not pile its whole tree on one rank.
+  When the header names a session the router has not seen yet (a replay that
+  starts inside an agent's turn, or a router restart), the subagent is placed
+  as `new` and reserves its parent on that worker: later subagents of the same
+  parent inherit the reservation as they would a pinned parent's worker, and
+  the parent's own first request goes there as `inherit`, within the same
+  bound. A reservation is not a live session and expires like one.
   Otherwise the session is `new`; the header is ignored for an established,
   rebound or expired session. The client must send the header: aiperf's
   agentic mode sends it with
