@@ -25,6 +25,7 @@ import torch
 
 from atom.kv_transfer.disaggregation.types import SaveOperationId, SaveSourceGroupId
 from atom.kv_transfer.offload.atom_lmcache_staging import (
+    StagingTimer,
     _PipelineStage,
     _StagingBuffer,
     _ThreadTransferState,
@@ -369,9 +370,11 @@ class BlockGPUConnector:
     def last_transfer_stats(self) -> dict[str, int]:
         """Return counts and fast-path evidence for this thread's last transfer.
 
-        This intentionally contains no phase or GPU-event timings.  It exists
-        so serving logs and the hardware probe can distinguish a real zero-byte
-        operation from unavailable instrumentation and verify which path ran.
+        It exists so serving logs and the hardware probe can distinguish a real
+        zero-byte operation from unavailable instrumentation and verify which
+        path ran. Phase timings (``pack_ms``, ``copy_ms``, ``transfer_ms``,
+        ``sync_ms``, ``queue_ms``, ``effective_gbps``) are present only for a
+        successful CUDA transfer under ``OFFLOAD_PROFILE``; see `StagingTimer`.
         """
         stats = getattr(self._tls, "last_transfer_stats", None)
         return dict(stats) if stats is not None else self._unavailable_transfer_stats()
@@ -431,6 +434,13 @@ class BlockGPUConnector:
 
     def _use_cuda(self) -> bool:
         return self.device.type == "cuda"
+
+    def _transfer_timer(self) -> StagingTimer | None:
+        """A timer for the next transfer: only under ``OFFLOAD_PROFILE`` on a
+        CUDA device, so an unprofiled transfer records no extra events."""
+        if envs.OFFLOAD_PROFILE and self._use_cuda():
+            return StagingTimer()
+        return None
 
     def _thread_state(self) -> _ThreadTransferState:
         states = getattr(self._tls, "states", None)
@@ -880,6 +890,7 @@ class BlockGPUConnector:
         stage_b: _PipelineStage,
         stage_b_enqueued: Callable[[_TransferGroup, Any], None] | None = None,
         block_id_owner: Any | None = None,
+        timer: StagingTimer | None = None,
     ) -> None:
         """Drive an event-synced two-stage staging pipeline.
 
@@ -913,6 +924,7 @@ class BlockGPUConnector:
             release_buffer=self._release_staging_buffer_if_requested,
             recover_buffer=recover,
             stage_b_enqueued=stage_b_enqueued,
+            timer=timer,
         )
 
     def from_gpu(self, memory_obj: Any, start: int, end: int, **kwargs) -> None:
@@ -953,6 +965,12 @@ class BlockGPUConnector:
                 # below and every stage-A pack inherit the dependency.
                 self._wait_for_save_source(state, producer_event)
                 stats["producer_fenced"] = 1
+            timer = self._transfer_timer()
+            if timer is not None:
+                # After the producer wait is enqueued. The dense save has
+                # already host-waited that producer, so queue_ms is then the
+                # time this transfer's first work waited to start on the GPU.
+                timer.begin(state.pack_stream)
             pack_stage, block_id_owner, prepared_ids_active = (
                 self._prepare_block_id_stage(
                     state, groups, "gpu_to_chunk_major_device_buffer"
@@ -973,7 +991,15 @@ class BlockGPUConnector:
                 ),
                 stage_b_enqueued=self._queue_source_safe_group,
                 block_id_owner=block_id_owner,
+                timer=timer,
             )
+            if timer is not None:
+                stats.update(
+                    timer.summary(
+                        stats["total_bytes"],
+                        leg_names={"a": "pack_ms", "b": "copy_ms"},
+                    )
+                )
 
     def batched_to_gpu(
         self,
@@ -990,6 +1016,9 @@ class BlockGPUConnector:
                 return
             state, groups = prepared
             self._record_transfer_shape(stats, groups)
+            timer = self._transfer_timer()
+            if timer is not None:
+                timer.begin(state.pack_stream)
             pack_stage, block_id_owner, prepared_ids_active = (
                 self._prepare_block_id_stage(
                     state, groups, "chunk_major_device_buffer_to_gpu"
@@ -1009,4 +1038,12 @@ class BlockGPUConnector:
                 ),
                 stage_b=pack_stage,
                 block_id_owner=block_id_owner,
+                timer=timer,
             )
+            if timer is not None:
+                stats.update(
+                    timer.summary(
+                        stats["total_bytes"],
+                        leg_names={"a": "copy_ms", "b": "pack_ms"},
+                    )
+                )
