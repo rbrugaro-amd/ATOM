@@ -633,6 +633,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STATE_CHECKPOINT_DEMAND": lambda: (
         os.getenv("ATOM_STATE_CHECKPOINT_DEMAND", "1") == "1"
     ),
+    # Kimi-K3 KDA with a BF16 f_b_proj: pass the f_a column slice of the fused
+    # in_proj output to f_b_proj as is instead of copying it to a dense buffer
+    # first -- one [T, head_dim] copy kernel per KDA layer per step. Needs an
+    # aiter whose tgemm densifies A only for backends that cannot take a row
+    # stride (tuned_gemm `_READS_ROW_STRIDED_A`); older aiter fails on FlyDSL rows.
+    "ATOM_K3_KDA_F_A_STRIDED": lambda: _flag_env("ATOM_K3_KDA_F_A_STRIDED"),
     # Tokens kept between the prompt-end state checkpoint and the prompt end,
     # at least; the backend's own successor room still applies when it is
     # larger. A chat template rewrites the tail of an assistant turn when the
