@@ -155,6 +155,39 @@ def test_local_handoffs_keep_the_stack_bit_for_bit(mixes, monkeypatch, tokens):
         ) - len(WIRED)
 
 
+@pytest.mark.parametrize("tokens", [4096, 4101])
+def test_local_front_with_local_handoffs_keeps_the_stack_bit_for_bit(
+    mixes, monkeypatch, tokens
+):
+    """ATOM_K3_ROW_TAIL_LOCAL_FRONT on top of the local hand-offs: every row
+    tail runs its router gate and latent down-projection on its own rows and
+    gathers them (two more gathers each); the stack output is unchanged."""
+    monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "0")
+    stacks = _stacks()
+    inputs = _inputs(tokens)
+    base = mixes(lambda rank: _run(stacks[rank], inputs))
+    _wire(stacks)
+    for stack in stacks:
+        for layer in stack:
+            layer.block_sparse_moe.row_tail_local_front = True
+    both = mixes(lambda rank: _run(stacks[rank], inputs))
+
+    chunk = -(-tokens // WORLD)
+    for (want, want_log), (got, log) in zip(base, both):
+        _same(got, want)
+        assert not any(torch.isnan(t).any() for t in got[:3])
+        tails = want_log.count(("routed_expert_down_proj", tokens))
+        assert tails == len(CHAIN)
+        assert log.count(("routed_expert_down_proj", chunk)) == tails
+        assert log.count(("gate", chunk)) == tails
+        assert ("routed_expert_down_proj", tokens) not in log
+        assert log.count(("place", chunk)) == len(WIRED)
+        assert (
+            log.count(("all_gather", chunk))
+            == want_log.count(("all_gather", chunk)) + 2 * tails
+        )
+
+
 @pytest.mark.parametrize(
     "tokens,threshold,capturing",
     [(4095, "0", False), (4096, "4096", False), (4096, "0", True)],
