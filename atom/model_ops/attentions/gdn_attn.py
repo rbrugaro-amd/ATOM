@@ -146,6 +146,10 @@ class GDNAttentionMetadata:
     non_spec_query_start_loc: torch.Tensor | None = (
         None  # shape: [batch - num_spec_decodes + 1,]
     )
+    # Host copy of `non_spec_query_start_loc` for a prefill, under
+    # ATOM_KDA_HOST_CU_SEQLENS: the KDA chunk kernel plans from it instead of
+    # reading the device tensor back (a host sync at the first KDA layer).
+    non_spec_query_start_loc_cpu: torch.Tensor | None = None
 
     spec_state_indices_tensor: torch.Tensor | None = None  # shape: [batch, num_spec]
     # Optional read-side mapping: a state fork's source in column 0 (or, in the
@@ -1604,6 +1608,7 @@ class GDNStateMixin(PoolRowsMixin):
         query_start_loc = attn_metadata.cu_seqlens_q
         if is_prefill:
             query_start_loc = query_start_loc[: num_prefills + 1]
+        query_start_loc_cpu = None
         nums_dict, batch_ptr, token_chunk_offset_ptr = None, None, None
 
         def state_indices(buffer):
@@ -1626,6 +1631,11 @@ class GDNStateMixin(PoolRowsMixin):
             )
             spec_query_start_loc = None
             non_spec_query_start_loc = query_start_loc
+            if is_prefill and envs.ATOM_KDA_HOST_CU_SEQLENS:
+                host_cu = self.model_runner.forward_vars["cu_seqlens_q"].np
+                query_start_loc_cpu = torch.from_numpy(
+                    np.ascontiguousarray(host_cu[: num_prefills + 1])
+                )
             num_accepted_tokens = None
             spec_sequence_masks = None
             num_spec_decodes = 0
@@ -1711,6 +1721,7 @@ class GDNStateMixin(PoolRowsMixin):
             has_initial_state=has_initial_state,
             spec_query_start_loc=spec_query_start_loc,
             non_spec_query_start_loc=non_spec_query_start_loc,
+            non_spec_query_start_loc_cpu=query_start_loc_cpu,
             spec_state_indices_tensor=spec_state_indices_tensor,
             spec_state_indices_in_tensor=spec_state_indices_in_tensor,
             non_spec_state_indices_tensor=non_spec_state_indices_tensor,
