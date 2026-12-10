@@ -620,6 +620,7 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             self._plan_ring_checkpoints(found)
         rows = midstep_rerun_rows(found, batch.num_scheduled_tokens)
         head_ranges = rows.pop("head_ranges", ())
+        kda_cu_host = rows.get("kda_cu") if envs.ATOM_KDA_HOST_CU_SEQLENS else None
         # One small metadata transfer; token-sized ranges are built on the device.
         packed = torch.tensor(
             [value for values in rows.values() for value in values],
@@ -630,6 +631,9 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         for name, values in rows.items():
             result[name] = packed[offset : offset + len(values)]
             offset += len(values)
+        if kda_cu_host is not None:
+            # The KDA call's `cu_seqlens_cpu` (ATOM_KDA_HOST_CU_SEQLENS).
+            result["kda_cu_cpu"] = torch.tensor(kda_cu_host, dtype=torch.int32)
         if head_ranges:
             result["kda_tokens"] = torch.cat(
                 [torch.arange(sum(batch.num_scheduled_tokens), device=self.device)]
@@ -848,7 +852,10 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         regions, num_slots = super().state_slot_regions()
         if _window_ring(self) is None:
             return regions, num_slots
-        for plane in (self.model_runner.dspark_ring_kv, self.model_runner.dspark_ring_tag):
+        for plane in (
+            self.model_runner.dspark_ring_kv,
+            self.model_runner.dspark_ring_tag,
+        ):
             assert plane.is_contiguous() and plane.shape[1] == num_slots, (
                 f"DSpark window ring plane {tuple(plane.shape)} does not share the "
                 f"state pool's {num_slots} slots"

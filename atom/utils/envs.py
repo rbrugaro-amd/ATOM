@@ -1018,6 +1018,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # its state slots instead of masking the device tensor, whose `nonzero`
     # waits for every queued forward (a host sync in each prefill step's
     # metadata preparation). Off by default.
+    # Hand the KDA prefill chunk kernel a host copy of its `cu_seqlens` (the
+    # step's query start offsets; a checkpointing step's head ranges too), so
+    # it plans without reading the device tensor back: a host sync at the
+    # first KDA layer of every prefill step. Off by default.
+    "ATOM_KDA_HOST_CU_SEQLENS": lambda: _flag_env("ATOM_KDA_HOST_CU_SEQLENS"),
     "ATOM_REPLAYSSM_HOST_PREFILL_PARK": lambda: _flag_env(
         "ATOM_REPLAYSSM_HOST_PREFILL_PARK"
     ),
