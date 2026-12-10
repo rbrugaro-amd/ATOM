@@ -82,6 +82,9 @@ def native(monkeypatch, aiter_shape):
     # The stand-in AITER names no fp8 for the arch; pin e4m3fn.
     monkeypatch.setitem(dtypes.d_dtypes, "fp8", FP8)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+    # `MLAAttention.__init__` asks `kernel_arch()` (#3354) for the current
+    # device's arch; with a GPU visible it would look up the "cpu" device above.
+    monkeypatch.setattr(attention_mla, "kernel_arch", lambda: False)
     for name in ("ATOM_USE_TRITON_MLA", "ATOM_MLA_KV_SHUFFLED", "ATOM_MLA_PAGE_SIZE"):
         monkeypatch.delenv(name, raising=False)
     return cfg
