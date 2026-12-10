@@ -6,9 +6,15 @@ the step has a host copy, and nothing new otherwise."""
 import sys
 import types
 
+import pytest
 import torch
 
 from atom.utils import envs
+
+# The Kimi-K3 model module's import probes the GPU arch (aiter Triton helpers).
+requires_gpu = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="kimi_k3.model needs a GPU to import"
+)
 
 
 def _fake_kernel(monkeypatch):
@@ -39,6 +45,7 @@ def _layer():
     return layer
 
 
+@requires_gpu
 def test_run_kda_passes_the_host_copy_only_when_given(monkeypatch):
     calls = _fake_kernel(monkeypatch)
     layer = _layer()
@@ -52,6 +59,7 @@ def test_run_kda_passes_the_host_copy_only_when_given(monkeypatch):
     assert calls[-1]["cu_seqlens"] is cu
 
 
+@requires_gpu
 def test_prefill_kda_hands_the_checkpoint_offsets_over(monkeypatch):
     calls = _fake_kernel(monkeypatch)
     layer = _layer()
