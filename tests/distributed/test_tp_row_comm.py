@@ -11,6 +11,7 @@ the row layout, not the aiter kernels (see `test_tp_row_comm_gpu.py`)."""
 
 import importlib
 import threading
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -129,12 +130,14 @@ def test_env_defaults_keep_nccl(monkeypatch):
         "ATOM_K3_ROW_TAIL_COMM",
         "ATOM_K3_ROW_TAIL_FLY_LEVEL",
         "ATOM_K3_ROW_TAIL_FLY_AG_QUANT",
+        "ATOM_K3_ROW_TAIL_FLY_AG_CA",
         "ATOM_K3_ROW_TAIL_MAX_BYTES",
     ):
         monkeypatch.delenv(name, raising=False)
     assert envs.ATOM_K3_ROW_TAIL_COMM == "nccl"
     assert envs.ATOM_K3_ROW_TAIL_FLY_LEVEL == "fp"
     assert envs.ATOM_K3_ROW_TAIL_FLY_AG_QUANT is False
+    assert envs.ATOM_K3_ROW_TAIL_FLY_AG_CA is False
     assert envs.ATOM_K3_ROW_TAIL_MAX_BYTES == 256 << 20
     assert trc.row_tail_comm(object()) is None
 
@@ -158,6 +161,9 @@ def test_row_tail_comm_is_cached_per_group_and_setting(monkeypatch):
     b = trc.row_tail_comm(group)
     assert b is not a and b.backend == "fly"
     assert trc.row_tail_comm(_Group(_World(1), 0)) is not b
+    monkeypatch.setenv("ATOM_K3_ROW_TAIL_FLY_AG_CA", "1")
+    c = trc.row_tail_comm(group)
+    assert c is not b and c.fly_ag_ca and not b.fly_ag_ca
 
 
 # ---- ca ------------------------------------------------------------------------
@@ -431,6 +437,58 @@ def test_fly_backend_levels_and_sites(
         ]
 
 
+@pytest.mark.parametrize(
+    "level,ag_quant,ag_max,moe_in_path",
+    [
+        ("fp", False, 1 << 30, "ca"),
+        ("int8", True, 1 << 30, "fly"),
+        ("fp", False, 16, "fly_raw"),
+    ],
+    ids=["exact", "quantized-moe-input", "ca-refuses"],
+)
+def test_fly_ag_ca_sends_exact_gathers_to_ca(
+    monkeypatch, level, ag_quant, ag_max, moe_in_path
+):
+    """ATOM_K3_ROW_TAIL_FLY_AG_CA: every exact gather takes ca where it
+    accepts it; a quantized MoE-input gather and the reduce-scatters stay on
+    FlyDSL; same rows either way."""
+    world = _World()
+    fake = _FakeQuickRsAgModule(world)
+    monkeypatch.setattr(trc, "_load_quick_rs_ag", lambda: fake)
+    tokens = 8197
+    parts = _partials(tokens, cols=7 * 16)
+    chunk = -(-tokens // W)
+
+    def on_rank(rank):
+        group = _Group(world, rank, ca=_CA(ag_max=ag_max))
+        comm = trc.RowComm(
+            group,
+            "fly",
+            fly_level=level,
+            fly_ag_quant=ag_quant,
+            fly_ag_ca=True,
+            vote=_vote_for(world),
+        )
+        out = comm.reduce_scatter(parts[rank], chunk)
+        gathers = [
+            comm.all_gather(out, site)
+            for site in (trc.SITE_MOE_FRONT, trc.SITE_MOE_INPUT, trc.SITE_RESIDUAL)
+        ]
+        return out, gathers, comm.calls
+
+    exact_path = "fly_raw" if ag_max == 16 else "ca"
+    results = _run(world, on_rank)
+    want = torch.cat([out for out, _, _ in results])
+    for rank, (out, (front, moe_in, resid), calls) in enumerate(results):
+        assert torch.equal(out, _reference_rs(parts, chunk, rank))
+        assert torch.equal(front, want) and torch.equal(resid, want)
+        assert torch.equal(moe_in, want)  # the fake's quantized gather is exact
+        paths = Counter({("reduce_scatter", "fly"): 1})
+        paths[("all_gather", exact_path)] += 2
+        paths[("all_gather", moe_in_path)] += 1
+        assert calls == paths
+
+
 def test_fly_flattens_trailing_dims():
     world = _World()
     fake = _FakeQuickRsAgModule(world)
@@ -544,7 +602,7 @@ def test_tp_row_shard_routes_through_the_row_tail_comm(monkeypatch):
     def on_rank(rank):
         local.group = _Group(world, rank, ca=_CA())
         local.group._atom_row_tail_comms = {
-            ("ca", "fp", False, 256 << 20): trc.RowComm(
+            ("ca", "fp", False, False, 256 << 20): trc.RowComm(
                 local.group, "ca", vote=_vote_for(world)
             )
         }
