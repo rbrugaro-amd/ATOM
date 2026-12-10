@@ -56,13 +56,22 @@ FLY_LEVELS = ("fp", "int8", "int6", "int4")
 SITE_MOE_INPUT = "moe_input"
 SITE_RESIDUAL = "residual"
 SITE_MOE_FRONT = "moe_front"
+# Exact by contract: what `all_gather_parts` gathers (bytes of fp8 / fp4
+# data, their scales, top-k ids) must arrive unchanged on every backend.
+SITE_EXACT = "exact"
 
 
 def pad_rows(x: torch.Tensor, missing: int) -> torch.Tensor:
-    """`x` with `missing` zero rows appended on dim 0, for any rank."""
+    """`x` with `missing` zero rows appended on dim 0, for any rank. A tensor
+    torch cannot pad in its own dtype (fp8, fp4x2, e8m0) is padded as bytes."""
     if not missing:
         return x
-    return nn.functional.pad(x, (0, 0) * (x.dim() - 1) + (0, missing))
+    if x.is_floating_point() and x.element_size() >= 2:
+        return nn.functional.pad(x, (0, 0) * (x.dim() - 1) + (0, missing))
+    raw = nn.functional.pad(
+        _as_2d(x.contiguous()).view(torch.uint8), (0, 0, 0, missing)
+    )
+    return raw.view(x.dtype).view((x.shape[0] + missing,) + tuple(x.shape[1:]))
 
 
 def _nbytes(t: torch.Tensor) -> int:
@@ -71,6 +80,31 @@ def _nbytes(t: torch.Tensor) -> int:
 
 def _as_2d(t: torch.Tensor) -> torch.Tensor:
     return t.reshape(t.shape[0], -1)
+
+
+def _as_bytes(t: torch.Tensor) -> torch.Tensor:
+    """`t`'s rows as their uint8 bytes, `[S, row_bytes]` (a view)."""
+    return _as_2d(t).view(torch.uint8)
+
+
+def as_words(t: torch.Tensor) -> torch.Tensor:
+    """`t` as a tensor every gather backend copies verbatim: 2-byte dtypes as
+    they are; a 1- or 4-byte tensor (fp8 / fp4 data, e8m0 or fp32 scales,
+    int32 ids) as bf16 words when its rows have an even byte count, else as
+    uint8. A view; `from_words` undoes it on the gathered rows."""
+    if t.element_size() == 2:
+        return t
+    raw = _as_bytes(t)
+    return raw.view(torch.bfloat16) if raw.shape[1] % 2 == 0 else raw
+
+
+def from_words(gathered: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
+    """`as_words`'s gathered rows back in `like`'s dtype and row shape."""
+    if like.element_size() == 2:
+        return gathered
+    return (
+        gathered.view(torch.uint8).view(like.dtype).view((-1,) + tuple(like.shape[1:]))
+    )
 
 
 def _cpu_vote(group, ok: bool) -> bool:
@@ -125,6 +159,7 @@ class RowComm:
         fly_level: str = "fp",
         fly_ag_quant: bool = False,
         fly_ag_ca: bool = False,
+        grouped: bool = False,
         max_bytes: int = 256 << 20,
         vote: Callable[[Any, bool], bool] = _cpu_vote,
     ) -> None:
@@ -139,6 +174,8 @@ class RowComm:
         self.fly_ag_quant = fly_ag_quant and fly_level != "fp"
         # fly: exact (RAW) gathers take ca where it accepts them.
         self.fly_ag_ca = fly_ag_ca
+        # `all_gather_parts`: several tensors in one ca `all_gatherv` launch.
+        self.grouped = grouped
         self.max_bytes = int(max_bytes)
         self._vote = vote
         self.built = backend == "nccl"
@@ -331,6 +368,29 @@ class RowComm:
         self._took("all_gather", "ca" if use_ca else "nccl", x)
         return out
 
+    def all_gather_parts(self, parts: list[torch.Tensor]) -> list[torch.Tensor]:
+        """Several tensors of this rank's `[S, ...]` rows (fp8 data and its
+        scales, a routed wire) -> each one's `[W*S, ...]`, bytes unchanged.
+
+        With `grouped`, the custom all-reduce communicator's `all_gatherv`
+        moves them in one launch where it takes them (it copies bytes
+        whatever the dtype; a part goes as its uint8 bytes). Otherwise, or
+        when it declines, each part takes `all_gather` at the exact site:
+        these bytes are never quantized."""
+        self.ensure_built()
+        parts = [p.contiguous() for p in parts]
+        if self.grouped and self.ca is not None and len(parts) > 1:
+            gatherv = getattr(self.ca, "custom_all_gatherv", None)
+            if gatherv is not None:
+                outs = gatherv([_as_bytes(p) for p in parts])
+                if outs is not None:
+                    self._took("all_gather_parts", "ca_v", parts[0])
+                    return [
+                        o.view(p.dtype).view((-1,) + tuple(p.shape[1:]))
+                        for o, p in zip(outs, parts)
+                    ]
+        return [from_words(self.all_gather(as_words(p), SITE_EXACT), p) for p in parts]
+
     def close(self) -> None:
         if self.fly is not None:
             self.fly.close()
@@ -350,7 +410,8 @@ def row_tail_comm(group) -> RowComm | None:
     ag_quant = envs.ATOM_K3_ROW_TAIL_FLY_AG_QUANT
     ag_ca = envs.ATOM_K3_ROW_TAIL_FLY_AG_CA
     max_bytes = envs.ATOM_K3_ROW_TAIL_MAX_BYTES
-    key = (backend, level, ag_quant, ag_ca, max_bytes)
+    grouped = envs.ATOM_K3_ROW_TAIL_AG_GROUPED
+    key = (backend, level, ag_quant, ag_ca, max_bytes, grouped)
     cache = getattr(group, "_atom_row_tail_comms", None)
     if cache is None:
         cache = {}
@@ -363,6 +424,7 @@ def row_tail_comm(group) -> RowComm | None:
             fly_level=level,
             fly_ag_quant=ag_quant,
             fly_ag_ca=ag_ca,
+            grouped=grouped,
             max_bytes=max_bytes,
         )
     return comm

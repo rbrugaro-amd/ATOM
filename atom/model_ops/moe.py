@@ -5805,6 +5805,89 @@ class FusedMoE(torch.nn.Module):
             False,
         )
 
+    # ---- routed rows built on their owner (a TP row-sharded tail) ----------
+    #
+    # A model that holds each row on one TP rank (Kimi-K3's row tail) can route
+    # the row there and move only what the experts take: top-k weights and
+    # ids, and the activation already in the experts' MXFP4 with its e8m0
+    # scales, rather than the router logits and the bf16 activation.
+    # `routed_wire_refusal` says whether this layer's experts take it;
+    # `route_rows` and `quantize_rows_for_experts` run on the owner;
+    # `forward_routed_rows` runs the experts on the gathered rows.
+
+    def routed_wire_refusal(self, rows: int) -> str | None:
+        """Why the routed experts cannot take owner-routed MXFP4 rows on a
+        `rows`-row step, or None when they can: `forward(x, logits)` and
+        `forward_routed_rows` over `route_rows` / `quantize_rows_for_experts`
+        of the same rows then run the same routing and the same fused MoE
+        on the same bytes. Asked at run time (online quant and the backends
+        are set after construction); every input is the same on every rank."""
+        qm = self.quant_method
+        if type(qm) is not Mxfp4MoEMethod:
+            return f"experts are {type(qm).__name__}, not Mxfp4MoEMethod"
+        if qm.fused_experts is not None:
+            return "a modular kernel runs the experts"
+        if qm.use_triton or qm.use_triton_ep:
+            return "Triton experts"
+        if qm.use_flydsl_herd:
+            return "HERD routing"
+        if qm.routed_rows_wire is not None:
+            return "the method moves rows in its own wire"
+        if qm.quant_type != QuantType.per_1x32 or self.w13_weight.dtype != dtypes.fp4x2:
+            return "weights are not per-1x32 MXFP4"
+        if qm.activation_dtype(self, rows) != dtypes.fp4x2:
+            return "fused_moe does not quantize the activations to MXFP4"
+        if getattr(self, "w13_input_scale", None) is not None:
+            return "static activation scales"
+        if self.sp_mega_moe is not None or self._comm_fused_moe is not None:
+            return "SP MegaMoE / comm-fused MoE"
+        parallel = self.moe_parallel_config
+        if get_dp_group().world_size > 1 or parallel.dp_logical_ratio > 1:
+            return "DP gathers the routed rows"
+        if parallel.pcp_merge:
+            return "the PCP merge gathers the routed rows"
+        if self.balance_router_logits is not None:
+            return "fake-EPLB balanced logits"
+        if self.fused_route is not None:
+            return "a fused route places the step"
+        if self.num_fused_shared_experts:
+            return "fused shared experts"
+        return None
+
+    def route_rows(
+        self, hidden_states: torch.Tensor, router_logits: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`(topk_weights, topk_ids)` of some rows of a step, logical, as
+        `forward` routes those rows (per row; `routed_wire_refusal` is None)."""
+        return self.quant_method.select_experts(self, hidden_states, router_logits)
+
+    def quantize_rows_for_experts(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`(x_fp4, e8m0_scale [rows, K / 32])` of some rows: the per-1x32
+        MXFP4 quant fused_moe runs on a prefill step's activations before it
+        sorts the scales (aiter's split path; per row, so a subset's rows are
+        the bytes of those rows of the whole)."""
+        return get_hip_quant(QuantType.per_1x32)(
+            hidden_states, quant_dtype=dtypes.fp4x2, shuffle=False
+        )
+
+    def forward_routed_rows(
+        self,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        x_scale: torch.Tensor,
+    ) -> torch.Tensor:
+        """The routed experts on every row of a step from owner-built
+        routes and MXFP4 rows (`route_rows`, `quantize_rows_for_experts`,
+        then a gather): `forward_impl`'s TP path with the routing done.
+        Eager only; the caller is inside an opaque op."""
+        output = self._run_experts(x, topk_weights, topk_ids, x_scale)
+        if self.reduce_results and (self.tp_size > 1 or self.ep_size > 1):
+            output = get_tp_group().all_reduce(output, ca_fp8_quant=False)
+        return output
+
     def _route(
         self,
         hidden_states: torch.Tensor,

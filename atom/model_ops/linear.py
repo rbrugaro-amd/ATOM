@@ -1691,6 +1691,27 @@ class LinearBase(nn.Module):
             envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
         )
 
+    def per_token_fp8_input(self) -> bool:
+        """Whether `forward` quantizes a bf16 `x` itself, per token to FP8
+        (dynamic, no static input scale), before an a8w8 GEMM; then
+        `quantize_input` gives the bytes it would. Read at run time: online
+        quantization sets the quant type after loading."""
+        return (
+            not self.runs_bf16
+            and self.native_a8_group_rows is None
+            and self.quant_type.value == QuantType.per_Token.value
+            and self.params_dtype == dtypes.fp8
+            and getattr(self, "input_scale", None) is None
+        )
+
+    def quantize_input(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """`(x_q, x_scale)` exactly as `forward` quantizes a 2-D bf16 `x` on
+        a `per_token_fp8_input` layer: per token, so the rows of a subset
+        are the same bytes as those rows of the whole, and
+        `forward(x_q, x_scale)` equals `forward(x)`."""
+        assert self.per_token_fp8_input(), "not a per-token FP8 input layer"
+        return self.quant_func(x, quant_dtype=self.params_dtype, scale=None)
+
     @mark_trace
     def forward(
         self,

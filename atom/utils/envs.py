@@ -1393,6 +1393,30 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES": lambda: _flag_env(
         "ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES", "0"
     ),
+    # Kimi-K3 row tail with ATOM_K3_ROW_TAIL_LOCAL_FRONT: the MoE-input
+    # all-gather (which then feeds only the shared experts) moves the shared
+    # gate_up's per-token FP8 activation and scales, quantized on the owning
+    # rank by gate_up's own quant, instead of bf16. Same bytes reach the GEMM.
+    "ATOM_K3_ROW_TAIL_MOE_INPUT_FP8": lambda: _flag_env(
+        "ATOM_K3_ROW_TAIL_MOE_INPUT_FP8", "0"
+    ),
+    # Kimi-K3 row tail with ATOM_K3_ROW_TAIL_LOCAL_FRONT: route on the owning
+    # rank and all-gather top-k weights / ids and the latent in the experts'
+    # MXFP4 (+ e8m0 scales) instead of the router logits and the bf16 latent.
+    "ATOM_K3_ROW_TAIL_ROUTED_WIRE": lambda: _flag_env(
+        "ATOM_K3_ROW_TAIL_ROUTED_WIRE", "0"
+    ),
+    # Kimi-K3 row tail: a gather of several per-row tensors (fp8 + scales,
+    # the routed wire) takes one custom all-reduce `all_gatherv` launch where
+    # it accepts them, instead of one gather per tensor.
+    "ATOM_K3_ROW_TAIL_AG_GROUPED": lambda: _flag_env(
+        "ATOM_K3_ROW_TAIL_AG_GROUPED", "0"
+    ),
+    # Debug: with ATOM_K3_ROW_TAIL_ROUTED_WIRE / _MOE_INPUT_FP8, also run the
+    # plain path on every row-tail step and log whether the outputs match.
+    "ATOM_K3_ROW_TAIL_WIRE_CHECK": lambda: _flag_env(
+        "ATOM_K3_ROW_TAIL_WIRE_CHECK", "0"
+    ),
     # Fuse into a per-rank replica on a layer EPLB does not place; on a layer
     # EPLB places it is fused as routed. Ignored on MegaMoE's MoRI dispatch
     # (MoRI v2 DP + EP, stage 1 not fused) without EPLB, where the shared MLP

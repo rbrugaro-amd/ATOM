@@ -11,7 +11,7 @@ the same object hierarchy and skips the vision tower/projector tensors.
 import itertools
 import logging
 import weakref
-from typing import ClassVar
+from typing import ClassVar, NamedTuple
 
 import torch
 from aiter import ActivationType, QuantType, dtypes
@@ -131,6 +131,54 @@ def row_local_front(
     router_logits = rows.gather(gate(hidden_rows), SITE_MOE_FRONT)
     routed_input = rows.gather(down_proj(hidden_rows), SITE_MOE_FRONT)
     return router_logits, routed_input
+
+
+class RoutedRows(NamedTuple):
+    """Every row of a row-tail step as the routed experts take it, routed
+    and quantized on the rows' owner (`row_local_routed_front`):
+    `FusedMoE.forward_routed_rows(*rows)`."""
+
+    x: torch.Tensor  # [T, latent / 2] MXFP4 (fp4x2)
+    topk_weights: torch.Tensor  # [T, top_k]
+    topk_ids: torch.Tensor  # [T, top_k]
+    x_scale: torch.Tensor  # [T, latent / 32] e8m0
+
+
+_routed_front_logged = False
+
+
+def row_local_routed_front(
+    gate: nn.Module,
+    down_proj: nn.Module,
+    experts: FusedMoE,
+    hidden_rows: torch.Tensor,
+    rows,
+) -> RoutedRows:
+    """`row_local_front` that moves what the routed experts take instead of
+    the router logits and the bf16 latent (ATOM_K3_ROW_TAIL_ROUTED_WIRE).
+
+    The owner runs the gate and the latent down-projection on its rows as
+    `row_local_front` does, then routes them (`FusedMoE.route_rows`: the
+    per-row top-k `forward` runs) and quantizes the latent to the experts'
+    MXFP4 (`quantize_rows_for_experts`: the per-row quant fused_moe runs
+    first). One gather then moves fp4 data, top-k weights and ids and e8m0
+    scales, 2,032 instead of 8,960 bytes a row at K3.1's 896 experts and
+    3,584 latent. Every step is per row, so the experts see the bytes
+    `row_local_front` + `forward` would hand them."""
+    global _routed_front_logged
+    if not _routed_front_logged:
+        _routed_front_logged = True
+        logger.info(
+            "Kimi-K3 row tail: routing + MXFP4 latent on local rows (%d rows per "
+            "rank of %d), then all-gathered as top-k + fp4 + scales",
+            hidden_rows.shape[0],
+            rows.num_tokens,
+        )
+    router_logits = gate(hidden_rows)
+    latent = down_proj(hidden_rows)
+    topk_weights, topk_ids = experts.route_rows(latent, router_logits)
+    x, x_scale = experts.quantize_rows_for_experts(latent)
+    return RoutedRows(*rows.gather_parts([x, topk_weights, topk_ids, x_scale]))
 
 
 def _text_config(config):
@@ -529,6 +577,25 @@ class KimiSparseMoeBlock(nn.Module):
         self.row_tail_local_front = (
             self.row_shardable and envs.ATOM_K3_ROW_TAIL_LOCAL_FRONT
         )
+        # With the local front: route and quantize the latent on the owner
+        # and gather what the experts take (`row_local_routed_front`), and
+        # gather the shared experts' FP8 input instead of the bf16 MoE input
+        # (`row_tail_moe_input`). Both ask the experts / gate_up at the first
+        # row-tail step whether they take it (`_routed_wire_takes`,
+        # `_moe_input_fp8_takes`); a refusal is logged once and runs the
+        # plain path.
+        self.row_tail_routed_wire = (
+            self.row_tail_local_front and envs.ATOM_K3_ROW_TAIL_ROUTED_WIRE
+        )
+        self.row_tail_moe_input_fp8 = (
+            self.row_tail_local_front and envs.ATOM_K3_ROW_TAIL_MOE_INPUT_FP8
+        )
+        self._row_tail_wire_check = envs.ATOM_K3_ROW_TAIL_WIRE_CHECK and (
+            self.row_tail_routed_wire or self.row_tail_moe_input_fp8
+        )
+        self._routed_wire_by_rows: dict[int, bool] = {}
+        self._moe_input_fp8_ok: bool | None = None
+        self._wire_checks: dict[str, list[int]] = {}
         if self._use_dual_stream:
             # Register self so `maybe_dual_stream_split_forward` can look this module up
             # by prefix from static_forward_context (the op is Dynamo-opaque).
@@ -666,12 +733,103 @@ class KimiSparseMoeBlock(nn.Module):
             and not tbo_active()
         )
 
+    def _routed_wire_takes(self, num_tokens: int) -> bool:
+        """Whether this `num_tokens` row-tail step takes the routed wire
+        (ATOM_K3_ROW_TAIL_ROUTED_WIRE and the experts accept it)."""
+        if not self.row_tail_routed_wire:
+            return False
+        ok = self._routed_wire_by_rows.get(num_tokens)
+        if ok is None:
+            reason = self.experts.routed_wire_refusal(num_tokens)
+            ok = reason is None
+            if len(self._routed_wire_by_rows) < 4096:
+                self._routed_wire_by_rows[num_tokens] = ok
+            if not ok and not getattr(self, "_routed_wire_refusal_logged", False):
+                self._routed_wire_refusal_logged = True
+                logger.warning(
+                    "%s: ATOM_K3_ROW_TAIL_ROUTED_WIRE declined at %d rows (%s); "
+                    "gathering logits and the bf16 latent",
+                    self.prefix,
+                    num_tokens,
+                    reason,
+                )
+        return ok
+
+    def _moe_input_fp8_takes(self) -> bool:
+        """Whether the row tail gathers the shared experts' FP8 input
+        (ATOM_K3_ROW_TAIL_MOE_INPUT_FP8 and gate_up quantizes per token)."""
+        if not self.row_tail_moe_input_fp8:
+            return False
+        if self._moe_input_fp8_ok is None:
+            gate_up = self.shared_experts.gate_up_proj
+            self._moe_input_fp8_ok = bool(gate_up.per_token_fp8_input())
+            if not self._moe_input_fp8_ok:
+                logger.warning(
+                    "%s: ATOM_K3_ROW_TAIL_MOE_INPUT_FP8 declined: the shared "
+                    "gate_up is not a per-token FP8 input layer (%s, %s)",
+                    self.prefix,
+                    gate_up.quant_type,
+                    gate_up.params_dtype,
+                )
+        return self._moe_input_fp8_ok
+
+    def row_tail_front(self, hidden_rows: torch.Tensor, rows):
+        """The routed experts' input of every row of a row-tail step built
+        on the rows' owner: `RoutedRows` under the routed wire, else
+        `(router_logits, routed_input)` (`row_local_front`); None without
+        ATOM_K3_ROW_TAIL_LOCAL_FRONT."""
+        if not self.row_tail_local_front:
+            return None
+        if self._routed_wire_takes(rows.num_tokens):
+            return row_local_routed_front(
+                self.gate,
+                self.routed_expert_down_proj,
+                self.experts,
+                hidden_rows,
+                rows,
+            )
+        return row_local_front(
+            self.gate, self.routed_expert_down_proj, hidden_rows, rows
+        )
+
+    def row_tail_moe_input(self, hidden_rows: torch.Tensor, rows, front):
+        """The gathered MoE input for `row_sharded_moe`: the shared experts'
+        `(fp8, scale)` input when the front feeds the routed experts and
+        gate_up takes it (ATOM_K3_ROW_TAIL_MOE_INPUT_FP8), quantized here
+        on the owner by gate_up's own per-token quant; else bf16 rows."""
+        if front is None or not self._moe_input_fp8_takes():
+            return rows.gather(hidden_rows, SITE_MOE_INPUT)
+        q, scale = self.shared_experts.gate_up_proj.quantize_input(hidden_rows)
+        return tuple(rows.gather_parts([q, scale]))
+
+    def _wire_check(self, what: str, got: torch.Tensor, want: torch.Tensor) -> None:
+        """ATOM_K3_ROW_TAIL_WIRE_CHECK: count and log whether a wire path's
+        output equals the plain path's, bit for bit (debug only: syncs)."""
+        same = torch.equal(got, want)
+        diff = (got.float() - want.float()).abs().max().item() if not same else 0.0
+        counts = self._wire_checks.setdefault(what, [0, 0])
+        counts[0] += 1
+        counts[1] += int(not same)
+        if counts[0] in (1, 2, 10, 100, 1000) or (not same and counts[1] <= 3):
+            logger.info(
+                "Kimi-K3 row tail wire check %s %s rows=%d: bitwise=%s max_abs_diff=%.3e "
+                "(%d of %d checks differ)",
+                self.prefix,
+                what,
+                got.shape[0],
+                same,
+                diff,
+                counts[1],
+                counts[0],
+            )
+
     def row_sharded_moe(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         rows,
         prefix_rows: torch.Tensor,
-        front: tuple[torch.Tensor, torch.Tensor] | None = None,
+        front: tuple[torch.Tensor, torch.Tensor] | RoutedRows | None = None,
+        check: tuple | None = None,
     ) -> torch.Tensor:
         """Scatter routed/shared partials, normalize and project local rows,
         fold prefix/routed/shared in FP32, then cast once and gather.
@@ -685,9 +843,14 @@ class KimiSparseMoeBlock(nn.Module):
         inputs: the result is unchanged.
 
         `front`: `(router_logits, routed_input)` of every row, already
-        gathered (`row_local_front`); `hidden_states` then feeds only the
-        shared experts. The caller gathers it before this method, so before
-        the alt stream forks."""
+        gathered (`row_local_front`), or the routed experts' own input
+        (`RoutedRows`, `row_local_routed_front`); `hidden_states` then feeds
+        only the shared experts, and may be their `(fp8, scale)` input
+        (`row_tail_moe_input`). The caller gathers it before this method, so
+        before the alt stream forks.
+
+        `check` (ATOM_K3_ROW_TAIL_WIRE_CHECK, debug): `(bf16 hidden,
+        plain front)`; the plain path also runs and is compared."""
         overlap = getattr(self, "_row_tail_shared_overlap", False)
         if overlap:
             current = torch.cuda.current_stream()
@@ -695,12 +858,29 @@ class KimiSparseMoeBlock(nn.Module):
             alt.wait_stream(current)
             with torch.cuda.stream(alt):
                 shared_output = rows.scatter(self.shared_experts(hidden_states))
-        if front is None:
-            router_logits = self.gate(hidden_states)
-            routed_input = self.routed_expert_down_proj(hidden_states)
+        if isinstance(front, RoutedRows):
+            routed_output = self.experts.forward_routed_rows(*front)
         else:
-            router_logits, routed_input = front
-        routed_output = self.experts(routed_input, router_logits)
+            if front is None:
+                router_logits = self.gate(hidden_states)
+                routed_input = self.routed_expert_down_proj(hidden_states)
+            else:
+                router_logits, routed_input = front
+            routed_output = self.experts(routed_input, router_logits)
+        if check is not None:
+            check_hidden, check_front = check
+            if isinstance(front, RoutedRows):
+                self._wire_check(
+                    "routed",
+                    routed_output,
+                    self.experts(check_front[1], check_front[0]),
+                )
+            if isinstance(hidden_states, tuple):
+                self._wire_check(
+                    "shared",
+                    self.shared_experts(hidden_states),
+                    self.shared_experts(check_hidden),
+                )
         if overlap:
             # hidden_states (read on alt) is freed on `current`, after this.
             current.wait_stream(alt)
@@ -2362,11 +2542,15 @@ class KimiDecoderLayer(nn.Module):
             None if window is None else rows.shard(window),
             rows.scatter(attn_partial),
         )
-        front = (
-            row_local_front(moe.gate, moe.routed_expert_down_proj, hidden_rows, rows)
-            if moe.row_tail_local_front
-            else None
-        )
+        front = moe.row_tail_front(hidden_rows, rows)
+        check = None
+        if moe._row_tail_wire_check and front is not None:
+            check = (
+                rows.gather(hidden_rows, SITE_MOE_INPUT),
+                row_local_front(
+                    moe.gate, moe.routed_expert_down_proj, hidden_rows, rows
+                ),
+            )
         # Handing off on local rows, the residual is placed, not gathered: the
         # next layer's `attn_res_rows_forward` reads only this rank's rows.
         tail_rows = (
@@ -2375,7 +2559,11 @@ class KimiDecoderLayer(nn.Module):
             else rows
         )
         residual = moe.row_sharded_moe(
-            rows.gather(hidden_rows, SITE_MOE_INPUT), tail_rows, prefix_rows, front
+            moe.row_tail_moe_input(hidden_rows, rows, front),
+            tail_rows,
+            prefix_rows,
+            front,
+            check,
         )
         return residual, torch.zeros_like(residual), torch.zeros_like(residual)
 
@@ -2449,11 +2637,12 @@ class KimiDecoderLayer(nn.Module):
         if add_hidden is None:
             prefix[own].copy_(prefix_sum[own])
         if isinstance(mixed, tuple):
-            return (
-                _gather_rows_exact(rows, mixed[0]),
-                _gather_rows_exact(rows, mixed[1]),
-                prefix,
+            # fp8 data and scales in one call: one launch under
+            # ATOM_K3_ROW_TAIL_AG_GROUPED, else one exact gather each.
+            data, scale = rows.gather_parts(
+                [pad_rows(t, rows.chunk - t.shape[0]) for t in mixed]
             )
+            return data, scale, prefix
         return (
             _gather_rows_exact(rows, mixed),
             mixed.new_empty((1,), dtype=torch.float32),
