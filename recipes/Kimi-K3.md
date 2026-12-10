@@ -69,9 +69,12 @@ context parallelism are all served:
 - The dense projections (`self_attn.in_proj`, `f_b_proj`, `o_proj` and the
   shared experts) are read as the launch above leaves them, per-token FP8, or
   as BF16 where a deployment excludes them from the quant; mono needs no
-  `exclude_layer` entry. Per layer, `in_proj` and `f_b_proj` must share one
-  format, as must `o_proj` and both shared-expert projections: a KDA layer
-  that mixes them turns mono off, an MLA layer keeps its production K2.
+  `exclude_layer` entry. Per layer, `o_proj` and both shared-expert
+  projections must share one format, and so must `in_proj` and `f_b_proj`,
+  except that a BF16 `f_b_proj` next to an FP8 `in_proj` (`f_b_proj` excluded
+  alone, which keeps the production fused KDA decode on its BF16 `f_b`) is
+  read as is. A KDA layer with any other mix turns mono off, an MLA layer
+  keeps its production K2.
 
 With a drafter:
 

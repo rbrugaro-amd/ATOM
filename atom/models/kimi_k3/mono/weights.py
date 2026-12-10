@@ -213,7 +213,8 @@ class KdaLayer:
     seam: AttnRes
     w_in: torch.Tensor
     w_fb: torch.Tensor
-    # FP8 row scales (``_dense``): both set, or both None for plain bf16
+    # FP8 row scales (``_dense``): both set, both None for plain bf16, or
+    # in_proj's alone (FP8 in_proj, bf16 f_b: K1's ``fb_bf16``)
     w_in_s: torch.Tensor | None
     w_fb_s: torch.Tensor | None
     conv_w: torch.Tensor
@@ -286,10 +287,11 @@ def bind_kda(layer, layer_id: int, dims: Dims) -> KdaLayer:
     # [q | k | v | g | beta | f_a]; the kernels' offsets follow this order
     w_in, w_in_s = _dense(attn.in_proj, f"{name} in_proj", (dims.fused, HIDDEN))
     w_fb, w_fb_s = _dense(attn.f_b_proj, f"{name} f_b_proj", (dims.proj, HEAD_DIM))
-    # one K1 build reads both in one format
+    # K1 reads f_b as in_proj's format, or bf16 next to an FP8 in_proj (its
+    # ``fb_bf16``: a deployment excluding f_b_proj alone from the quant)
     _need(
-        (w_in_s is None) == (w_fb_s is None),
-        f"{name}: in_proj and f_b_proj are not both bf16 or both FP8",
+        w_in_s is not None or w_fb_s is None,
+        f"{name}: f_b_proj is FP8 but in_proj is bf16",
     )
     return KdaLayer(
         layer_id=layer_id,

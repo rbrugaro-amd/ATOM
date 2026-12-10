@@ -124,22 +124,50 @@ AS_FP8 = SimpleNamespace(scale=torch.ones(1))
 AS_BF16 = SimpleNamespace(scale=None)
 
 
-@pytest.mark.parametrize("fp8", ["in_proj", "f_b_proj"])
-def test_a_kda_layer_with_one_fp8_projection_is_refused(monkeypatch, fp8):
-    # one K1 build reads in_proj and f_b_proj one way
-    monkeypatch.setattr(W, "_dense", _dense_as)
-    dims = Dims(8)
+def _kda_layer(dims, in_proj, f_b_proj):
     attn = SimpleNamespace(
         _in_proj_fused=True,
         num_local_heads=dims.heads,
         head_dim=HEAD_DIM,
         conv_kernel_size=4,
         _kda_gate_lower_bound=-5.0,
-        **{p: AS_FP8 if p == fp8 else AS_BF16 for p in ("in_proj", "f_b_proj")},
+        in_proj=in_proj,
+        f_b_proj=f_b_proj,
     )
-    layer = SimpleNamespace(is_linear_attn=True, self_attn=attn)
-    with pytest.raises(MonoUnsupported, match="not both bf16 or both FP8"):
+    return SimpleNamespace(is_linear_attn=True, self_attn=attn)
+
+
+def test_an_fp8_f_b_next_to_a_bf16_in_proj_is_refused(monkeypatch):
+    # K1 has no build reading a bf16 in_proj with an FP8 f_b
+    monkeypatch.setattr(W, "_dense", _dense_as)
+    dims = Dims(8)
+    layer = _kda_layer(dims, AS_BF16, AS_FP8)
+    with pytest.raises(MonoUnsupported, match="f_b_proj is FP8 but in_proj is bf16"):
         W.bind_kda(layer, 1, dims)
+
+
+@pytest.mark.parametrize(
+    "in_proj, f_b_proj",
+    [(AS_BF16, AS_BF16), (AS_FP8, AS_FP8), (AS_FP8, AS_BF16)],
+    ids=["bf16", "fp8", "fp8-in-bf16-fb"],
+)
+def test_the_kda_formats_k1_builds_bind(monkeypatch, in_proj, f_b_proj):
+    # an FP8 in_proj next to a bf16 f_b (f_b_proj excluded from the quant
+    # alone) binds: K1's ``fb_bf16`` build reads it
+    monkeypatch.setattr(W, "_dense", _dense_as)
+    monkeypatch.setattr(W, "_seam", lambda *a: None)
+    monkeypatch.setattr(W, "_as_f32", lambda t, n, name: torch.zeros(n))
+    monkeypatch.setattr(W, "_vec", lambda *a: None)
+    monkeypatch.setattr(W, "_eps", lambda *a: 1e-5)
+    dims = Dims(8)
+    layer = _kda_layer(dims, in_proj, f_b_proj)
+    attn = layer.self_attn
+    attn.conv_weight = attn.A_log = attn.dt_bias = None
+    attn.o_norm = SimpleNamespace(weight=None)
+    layer.self_attention_attn_res = None
+    bound = W.bind_kda(layer, 1, dims)
+    assert bound.w_in_s is in_proj.scale
+    assert bound.w_fb_s is f_b_proj.scale
 
 
 @pytest.mark.parametrize("bf16", ["o_proj", "gate_up_proj", "down_proj"])
@@ -176,7 +204,7 @@ def test_the_kernels_index_through_these():
     assert kda.fb_w8_dword is kda_plan.fb_w8_dword
     assert kda.HD == HEAD_DIM
     for h, wave, lane in ((0, 0, 0), (1, 7, 63), (3, 2, 17)):
-        c = {"lane": lane, "wave": wave, "w8": True}
+        c = {"lane": lane, "wave": wave, "fb_w8": True}
         assert kda.fb_offset(c, h) == kda_plan.fb_w8_offset(h, wave, lane)
 
 

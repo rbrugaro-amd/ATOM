@@ -28,17 +28,19 @@ class _IxKey(NamedTuple):
     qlen: int
 
 
-def _plans(layers=6, w8=(False, False)):
+def _plans(layers=6, w8=(False, False), fb_bf16=False):
     """Layer 0 on the production path, every 3rd an MLA layer running K2 alone,
-    the rest KDA layers running both; ``w8``: K1's and K2's dense planes FP8."""
+    the rest KDA layers running both; ``w8``: K1's and K2's dense planes FP8;
+    ``fb_bf16``: f_b bf16 whatever in_proj is."""
     plans = []
     w_in_s, w_o_s = (object() if w else None for w in w8)
+    w_fb_s = None if fb_bf16 else w_in_s
     for i in range(layers):
         blocks, write_idx = layer_block(i)
         seam = SimpleNamespace(eps=1e-5, out_eps=1e-5)
         kda = SimpleNamespace(
             blocks=blocks, write_idx=write_idx, seam=seam, onorm_eps=1e-5,
-            lower_bound=-5.0, w_in_s=w_in_s,
+            lower_bound=-5.0, w_in_s=w_in_s, w_fb_s=w_fb_s,
         )  # fmt: skip
         moe = SimpleNamespace(
             blocks=blocks, write_idx=write_idx, seam=seam, ln_eps=1e-5, w_o_s=w_o_s
@@ -55,8 +57,8 @@ def _plans(layers=6, w8=(False, False)):
     return plans
 
 
-def _plan(replay_cap=0, indexer_keys=(), w8=(False, False)):
-    plans = _plans(w8=w8)
+def _plan(replay_cap=0, indexer_keys=(), w8=(False, False), fb_bf16=False):
+    plans = _plans(w8=w8, fb_bf16=fb_bf16)
     return K3Plan(
         k1_layers=k1_constants(plans),
         k2_layers=k2_constants(plans),
@@ -88,6 +90,16 @@ def test_fp8_dense_planes_select_the_w8_builds(k1_w8, k2_w8):
     plan = _plan(w8=(k1_w8, k2_w8))
     assert {k.w8 for k in plan.k1_keys(8, 8).values()} == {k1_w8}
     assert {k.w8 for k in plan.k2_keys(8).values()} == {k2_w8}
+    assert {k.fb_bf16 for k in plan.k1_keys(8, 8).values()} == {False}
+
+
+@pytest.mark.parametrize("k1_w8", [False, True])
+def test_a_bf16_f_b_selects_the_fb_bf16_build_only_next_to_an_fp8_in_proj(k1_w8):
+    # fb_bf16 names the one mixed format K1 builds: FP8 in_proj, bf16 f_b;
+    # an all-bf16 layer keeps the plain build (and its symbol)
+    plan = _plan(w8=(k1_w8, False), fb_bf16=True)
+    keys = plan.k1_keys(8, 8).values()
+    assert {(k.w8, k.fb_bf16) for k in keys} == {(k1_w8, k1_w8)}
 
 
 def test_the_indexer_is_named_only_on_the_steps_it_serves():

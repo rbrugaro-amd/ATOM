@@ -20,7 +20,8 @@ from atom.mono.runtime.consensus import MonoUnsupported
 class K1Constants:
     """A KDA layer's K1 build constants (``weights.KdaLayer``): its AttnRes
     block sources, the block it writes (-1: none), its norms' epsilons, the
-    gate's lower bound and whether in_proj / f_b are FP8 (``w8``)."""
+    gate's lower bound, whether in_proj / f_b are FP8 (``w8``) and whether
+    f_b stays bf16 next to an FP8 in_proj (``fb_bf16``)."""
 
     layer_id: int
     nblocks: int
@@ -30,6 +31,7 @@ class K1Constants:
     onorm_eps: float
     lower_bound: float
     w8: bool
+    fb_bf16: bool = False
 
 
 @dataclass(frozen=True)
@@ -59,6 +61,7 @@ def k1_constants(plans) -> tuple[K1Constants, ...]:
             onorm_eps=p.kda.onorm_eps,
             lower_bound=p.kda.lower_bound,
             w8=p.kda.w_in_s is not None,
+            fb_bf16=p.kda.w_in_s is not None and p.kda.w_fb_s is None,
         )
         for p in plans
         if p.mono
@@ -122,6 +125,7 @@ class K3Plan:
                 write_idx=c.write_idx,
                 state16=self.state16,
                 w8=c.w8,
+                fb_bf16=c.fb_bf16,
                 replay_cap=self.replay_cap,
                 replay_window=self.replay_window,
                 **k1.gemv_staging(rows),

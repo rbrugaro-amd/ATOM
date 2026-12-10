@@ -269,6 +269,10 @@ class KdaPreBuild:
     # in_proj and f_b as the production per-token FP8 GEMMs hold them
     # (``preshuffle.w8_offset``, a row scale each) rather than plain bf16
     w8: bool = field(default=False, metadata={"sym": "q"})
+    # with ``w8``: f_b stays plain bf16 while in_proj is FP8 (a deployment
+    # that excludes f_b_proj alone from the quant, e.g. so the production
+    # fused KDA decode keeps its bf16 f_b); f_b is FP8 iff ``w8`` and not this
+    fb_bf16: bool = field(default=False, metadata={"sym": "fb"})
     # ReplaySSM (``fla_ops.replayssm``): the record buffer's length (its
     # ``cache_len``), 0 without. A request's state is its checkpoint plus the
     # (k, u, g) records committed since (``write_pos``), rebuilt here; each
@@ -325,7 +329,8 @@ ABI = KernelAbi(
         "plain",
         "layer",
         "tl",
-        # in_proj / f_b's FP8 row scales (``w8``; 0 and unread without). Last:
+        # in_proj / f_b's FP8 row scales (``w8`` / ``fb_w8``; 0 and unread
+        # without). Last:
         # an argument ahead of others moves their kernarg offsets, and with
         # them every bf16 build's schedule
         "w_in_s",
@@ -1091,10 +1096,10 @@ def fb_loads(c, k):
     """This wave's f_b rows (``kda_gates``' MFMA A operands) into ``k["fb"]``:
     with a task's other inputs on a plain decode, after ``kda_gates``' polls
     on a verify (its f_a poll is L tokens' worth, and in vmcnt order it would
-    wait for the 32 KB, 16 KB with ``w8``). ``w8``: each 16 B half of the
+    wait for the 32 KB, 16 KB with ``fb_w8``). ``fb_w8``: each 16 B half of the
     lane's 32-column K block (``fb_w8_dword``) holds two operands, and the
     lane's four output rows' scales go into ``k["fbs"]``."""
-    if const_expr(c["w8"]):
+    if const_expr(c["fb_w8"]):
         halves = [
             fx.Vector(
                 bo.buffer_load(
@@ -1124,10 +1129,10 @@ def fb_loads(c, k):
 
 def fb_offset(c, h):
     """The dword of the lane's first f_b operand: wave w's rows 16 w .. of head
-    h, a lane 64 B of its row (K columns 32 g .., g = lane / 16). ``w8``: the
-    same columns' in the preshuffled E4M3 plane (``kda_plan.fb_w8_offset``)."""
+    h, a lane 64 B of its row (K columns 32 g .., g = lane / 16). ``fb_w8``:
+    the same columns' in the preshuffled E4M3 plane (``kda_plan.fb_w8_offset``)."""
     lane, wave = c["lane"], c["wave"]
-    if const_expr(c["w8"]):
+    if const_expr(c["fb_w8"]):
         return fb_w8_offset(h, wave, lane)
     fr = h * HD + wave * 16 + lane % 16
     return (fr * HD + (lane // 16) * 32) // 2
@@ -1183,7 +1188,7 @@ def kda_task_inputs(c, req, h, m0, channels, rows):
         state_loads(c, k)
     k["fb_at"] = fb_offset(c, h)
     # the lane's rows of the f_b MFMA's output (``gates_compute``): their
-    # dt_bias and (``w8``) their scales
+    # dt_bias and (``fb_w8``) their scales
     k["fb_row"] = h * HD + wave * 16 + 4 * (lane // 16)
     if const_expr(L == 1):
         fb_loads(c, k)
@@ -1286,11 +1291,11 @@ def gates_compute(c, k, h):
         kb = (lane // 16) * 32 + 8 * q
         xs = [fx.ptr_load(c["fa"] + (t * HD + kb + e)) for e in range(8)]
         xb = fx.Vector.from_elements(xs, fx.Float32).to(fx.BFloat16)
-        acc = mfma_bf16(gemv.operand(k["fb"][q], c["w8"]), xb, acc)
+        acc = mfma_bf16(gemv.operand(k["fb"][q], c["fb_w8"]), xb, acc)
     for i in range_constexpr(4):
         kk = wave * 16 + 4 * (lane // 16) + i
         g1 = acc[i]
-        if const_expr(c["w8"]):
+        if const_expr(c["fb_w8"]):
             g1 = g1 * k["fbs"][i]
         g = bf16r(g1) + k["dtb"][i]
         gate = fx.Float32(c["lb"]) * sigmoid(k["aa"] * g)
@@ -1812,6 +1817,8 @@ def build(key: KdaPreBuild):
             "write_idx": key.write_idx,
             "state16": key.state16,
             "w8": key.w8,
+            # f_b's own format (``fb_bf16``): it has its own loads and scales
+            "fb_w8": key.w8 and not key.fb_bf16,
             "put": mb.put,
             "poll": mb.poll,
             "red": lds.red.ptr,
