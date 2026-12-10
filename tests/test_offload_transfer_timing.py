@@ -139,9 +139,7 @@ def test_profiled_transfer_reports_leg_span_sync_and_queue(
         SimpleNamespace(tensor=torch.zeros(3, dtype=torch.uint8)),
     ]
     transfer = (
-        connector.batched_from_gpu
-        if direction == "d2h"
-        else connector.batched_to_gpu
+        connector.batched_from_gpu if direction == "d2h" else connector.batched_to_gpu
     )
     transfer(memory_objs, [0, 8, 16], [8, 16, 17], block_ids=list(range(5)))
 
