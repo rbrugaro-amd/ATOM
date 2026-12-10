@@ -754,6 +754,15 @@ class EngineCore:
         prof = getattr(self, "_step_prof", None)
         if prof is not None:
             prof.begin()
+        if (
+            getattr(self.scheduler, "_producer_watch", None) is not None
+            and envs.ATOM_PD_DEFER_SYNC_SCHEDULE
+        ):
+            # A deferred P/D producer schedules when the forward in flight has
+            # finished, as an undeferred one does: the batch then takes what
+            # became ready during that forward. Its output still lands behind
+            # the next launch.
+            self.runner_mgr.call_func("wait_deferred_output", wait_out=True)
         for hook in self.step_hooks:
             hook.before_schedule()
         result = self.scheduler.schedule()
