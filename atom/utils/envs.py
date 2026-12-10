@@ -2076,6 +2076,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Experimental: run the staging pack and copy legs on one stream.
     "OFFLOAD_SINGLE_STREAM": lambda: _flag_env("OFFLOAD_SINGLE_STREAM"),
+    # Kimi-K3 CPU state tier: a request's new image releases the image it
+    # resumed from (1), plus its own earlier non-grid images (2). 0 = off.
+    "OFFLOAD_STATE_SUPERSEDE": lambda: max(
+        0, _int_env_or_default("OFFLOAD_STATE_SUPERSEDE", 0)
+    ),
     # GPU staging buffer size in LMCache chunks, and an upper bound in bytes.
     # Unset derives the size from the KV geometry.
     "OFFLOAD_GPU_STAGING_CHUNKS": lambda: _optional_int_env(

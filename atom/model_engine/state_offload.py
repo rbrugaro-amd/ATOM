@@ -49,10 +49,7 @@ def state_supersede_mode() -> int:
     2: as 1, plus the request's own earlier non-grid images (prompt-end
        anchor superseded by its decode keep, and so on).
     """
-    try:
-        return max(0, int(os.environ.get("OFFLOAD_STATE_SUPERSEDE", "0") or 0))
-    except ValueError:
-        return 0
+    return envs.OFFLOAD_STATE_SUPERSEDE
 
 
 @dataclass(frozen=True)
@@ -221,9 +218,11 @@ class StateOffloadIndex:
                 "(rule: predecessor not a grid rung, not loading/voted, and "
                 "resumed from by no request other than the one storing).",
                 self.supersede_mode,
-                " and the request's own earlier non-grid images"
-                if self.supersede_mode >= 2
-                else "",
+                (
+                    " and the request's own earlier non-grid images"
+                    if self.supersede_mode >= 2
+                    else ""
+                ),
             )
 
     # ------------------------------- stores -------------------------------- #
