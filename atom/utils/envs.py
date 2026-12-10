@@ -1014,6 +1014,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Record-buffer depth L.  Must be >= 2*(mtp_k+1); raised automatically if
     # set too low.  Larger L means fewer checkpoint write-backs but a longer
     # rebuild each step; upstream measured 8-16 as the sweet spot.
+    # Park a prefill's ReplaySSM cursors (`write_pos`) from the host copy of
+    # its state slots instead of masking the device tensor, whose `nonzero`
+    # waits for every queued forward (a host sync in each prefill step's
+    # metadata preparation). Off by default.
+    "ATOM_REPLAYSSM_HOST_PREFILL_PARK": lambda: _flag_env(
+        "ATOM_REPLAYSSM_HOST_PREFILL_PARK"
+    ),
     "ATOM_REPLAYSSM_CACHE_LEN": lambda: int(
         os.getenv("ATOM_REPLAYSSM_CACHE_LEN", "16")
     ),
