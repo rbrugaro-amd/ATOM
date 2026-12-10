@@ -632,6 +632,90 @@ def test_row_tail_comm_backend_keeps_the_layer_bit_for_bit(
     )
 
 
+class _FakeStream:
+    """A CPU stand-in for a CUDA stream that logs its waits."""
+
+    def __init__(self, name):
+        self.name = name
+
+    def wait_stream(self, other):
+        _events.log.append(("wait", self.name, other.name))
+
+
+@pytest.mark.parametrize("layer_num", [4, 5], ids=["block-closes", "mid-block"])
+@pytest.mark.parametrize("tokens", [4096, 4101])
+def test_row_tail_shared_overlap_keeps_the_layer_bit_for_bit(
+    logged, monkeypatch, tokens, layer_num
+):
+    """ATOM_K3_ROW_TAIL_SHARED_OVERLAP: shared experts and their
+    reduce-scatter on alt, issued before the routed reduce-scatter, which
+    waits for them; same output."""
+    import contextlib
+
+    layers = _layers(layer_num)
+    inputs = _inputs(tokens)
+    plain = logged(lambda rank: layers[rank](None, *(x.clone() for x in inputs)))
+
+    main = _FakeStream("main")
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a: main)
+
+    @contextlib.contextmanager
+    def on_stream(stream):
+        _events.log.append(("enter", stream.name))
+        yield
+        _events.log.append(("exit", stream.name))
+
+    monkeypatch.setattr(torch.cuda, "stream", on_stream)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, s: None)
+    for layer in layers:
+        moe = layer.block_sparse_moe
+        moe.alt_stream = _FakeStream("alt")
+        moe._row_tail_shared_overlap = True
+    overlapped = logged(lambda rank: layers[rank](None, *(x.clone() for x in inputs)))
+
+    chunk = -(-tokens // WORLD)
+    padded = chunk * WORLD
+    for (want, _), (got, log) in zip(plain, overlapped):
+        assert all(torch.equal(a, b) for a, b in zip(got, want))
+        tail = log[log.index(("all_gather", chunk)) :]
+        assert tail == [
+            ("all_gather", chunk),
+            ("wait", "alt", "main"),
+            ("enter", "alt"),
+            ("shared_experts", tokens),
+            ("reduce_scatter", padded),
+            ("exit", "alt"),
+            ("gate", tokens),
+            ("routed_expert_down_proj", tokens),
+            ("experts", tokens),
+            ("wait", "main", "alt"),
+            ("reduce_scatter", padded),
+            ("routed_expert_norm", chunk),
+            ("routed_expert_up_proj", chunk),
+            ("all_gather", chunk),
+        ]
+
+
+@pytest.mark.parametrize(
+    "flag,alt,eligible",
+    [("1", True, True), ("0", True, False), ("1", False, False), (None, True, False)],
+)
+def test_row_tail_shared_overlap_flag_at_construction(
+    monkeypatch, stub_block_parts, flag, alt, eligible
+):
+    monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "0")
+    if flag is None:
+        monkeypatch.delenv("ATOM_K3_ROW_TAIL_SHARED_OVERLAP", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_K3_ROW_TAIL_SHARED_OVERLAP", flag)
+    config = _block(_weights(), 0, []).config
+    block = kimi.KimiSparseMoeBlock(
+        config, prefix="scope", alt_stream=object() if alt else None
+    )
+    assert block.row_shardable
+    assert block._row_tail_shared_overlap is eligible
+
+
 @pytest.mark.parametrize(
     "threshold,capturing,tbo_step",
     [("4096", False, False), ("4", True, False), ("4", False, True)],

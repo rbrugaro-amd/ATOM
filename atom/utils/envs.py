@@ -1341,6 +1341,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_K3_ROW_TAIL_MAX_BYTES": lambda: _nonnegative_int_env(
         "ATOM_K3_ROW_TAIL_MAX_BYTES", 256 << 20
     ),
+    # Kimi-K3 row tail: run the shared experts and their reduce-scatter on the
+    # MoE alt stream, overlapped with router -> latent down -> routed experts.
+    "ATOM_K3_ROW_TAIL_SHARED_OVERLAP": lambda: _flag_env(
+        "ATOM_K3_ROW_TAIL_SHARED_OVERLAP", "0"
+    ),
     # Fuse into a per-rank replica on a layer EPLB does not place; on a layer
     # EPLB places it is fused as routed. Ignored on MegaMoE's MoRI dispatch
     # (MoRI v2 DP + EP, stage 1 not fused) without EPLB, where the shared MLP
