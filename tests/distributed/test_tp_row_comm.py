@@ -602,7 +602,7 @@ def test_tp_row_shard_routes_through_the_row_tail_comm(monkeypatch):
     def on_rank(rank):
         local.group = _Group(world, rank, ca=_CA())
         local.group._atom_row_tail_comms = {
-            ("ca", "fp", False, False, 256 << 20): trc.RowComm(
+            ("ca", "fp", False, False, 256 << 20, False): trc.RowComm(
                 local.group, "ca", vote=_vote_for(world)
             )
         }
