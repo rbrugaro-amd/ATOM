@@ -6,14 +6,11 @@
 
 import torch
 from aiter.dist.parallel_state import get_tp_group
-from torch import nn
 
+from atom.distributed.tp_row_comm import SITE_RESIDUAL, pad_rows, row_tail_comm
 
-def _pad_rows(x: torch.Tensor, missing: int) -> torch.Tensor:
-    """`x` with `missing` zero rows appended on dim 0, for any rank."""
-    if not missing:
-        return x
-    return nn.functional.pad(x, (0, 0) * (x.dim() - 1) + (0, missing))
+# Kept under its old name for the callers that import it from here.
+_pad_rows = pad_rows
 
 
 class TpRowShard:
@@ -21,29 +18,42 @@ class TpRowShard:
 
     Pad to a multiple of the TP size and drop padded rows on gather.
     Per-token work runs locally; consumers needing every row gather first.
+
+    With `row_tail`, the gathers and scatters take the backend
+    `ATOM_K3_ROW_TAIL_COMM` picks (`tp_row_comm.RowComm`, aiter's intranode
+    collectives); otherwise, or with that unset, the group's direct NCCL path.
     """
 
-    def __init__(self, num_tokens: int, tp_size: int, tp_rank: int) -> None:
+    def __init__(
+        self, num_tokens: int, tp_size: int, tp_rank: int, row_tail: bool = False
+    ) -> None:
         self.num_tokens = num_tokens
         self.chunk = -(-num_tokens // tp_size)
         self.pad = self.chunk * tp_size - num_tokens
         self.start = tp_rank * self.chunk
         self.group = get_tp_group()
+        self.comm = row_tail_comm(self.group) if row_tail else None
 
     def shard(self, x: torch.Tensor) -> torch.Tensor:
         """Replicated `[T, ...]` -> this rank's rows (a view unless padded).
 
         Only the local rows are padded, never the whole replicated tensor."""
         rows = x[self.start : self.start + self.chunk]
-        return _pad_rows(rows, self.chunk - rows.shape[0])
+        return pad_rows(rows, self.chunk - rows.shape[0])
 
-    def gather(self, x: torch.Tensor) -> torch.Tensor:
-        """This rank's rows -> all `[T, ...]` rows."""
-        out = self.group.all_gather(x.contiguous(), use_custom=False, dim=0)
+    def gather(self, x: torch.Tensor, site: str = SITE_RESIDUAL) -> torch.Tensor:
+        """This rank's rows -> all `[T, ...]` rows. `site` names what is
+        gathered, for a backend that may quantize some gathers."""
+        if self.comm is not None:
+            out = self.comm.all_gather(x, site)
+        else:
+            out = self.group.all_gather(x.contiguous(), use_custom=False, dim=0)
         return out[: self.num_tokens] if self.pad else out
 
     def scatter(self, x: torch.Tensor) -> torch.Tensor:
         """Per-rank partial sums over all `[T, ...]` rows -> summed local rows."""
+        if self.comm is not None:
+            return self.comm.reduce_scatter(x, self.chunk)
         return self.group.reduce_scatter_tensor(
-            _pad_rows(x.contiguous(), self.pad), use_custom=False, dim=0
+            pad_rows(x.contiguous(), self.pad), use_custom=False, dim=0
         )

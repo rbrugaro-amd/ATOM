@@ -1318,6 +1318,29 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD": lambda: int(
         os.getenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "1024")
     ),
+    # Kimi-K3 TP8 row-sharded prefill tail (>= 4096-token steps): backend of its
+    # reduce-scatters and all-gathers (atom/distributed/tp_row_comm.py).
+    # "nccl" (default) keeps the TP group's direct NCCL path; "ca" the custom
+    # all-reduce communicator's IPC RS/AG (bf16, exact); "qr" QuickReduce INT4
+    # RS (8 ranks need ROCm/aiter#8968) + ca gathers; "fly" the FlyDSL Lamport
+    # RS/AG (ROCm/aiter#9522). Each call falls back -> ca -> nccl.
+    "ATOM_K3_ROW_TAIL_COMM": lambda: _choice_env(
+        "ATOM_K3_ROW_TAIL_COMM", "nccl", ("nccl", "ca", "qr", "fly")
+    ),
+    # "fly" row tail: the reduce-scatter's wire level ("fp" = exact bf16).
+    "ATOM_K3_ROW_TAIL_FLY_LEVEL": lambda: _choice_env(
+        "ATOM_K3_ROW_TAIL_FLY_LEVEL", "fp", ("fp", "int8", "int6", "int4")
+    ),
+    # "fly" row tail: quantize the MoE-input all-gather at the RS level too
+    # (the residual gather is always exact). Off by default.
+    "ATOM_K3_ROW_TAIL_FLY_AG_QUANT": lambda: _flag_env(
+        "ATOM_K3_ROW_TAIL_FLY_AG_QUANT", "0"
+    ),
+    # "fly" row tail: largest full tensor (RS input / AG output) it takes, in
+    # bytes; larger calls fall back. 8192 x 7168 bf16 is 117 MB.
+    "ATOM_K3_ROW_TAIL_MAX_BYTES": lambda: _nonnegative_int_env(
+        "ATOM_K3_ROW_TAIL_MAX_BYTES", 256 << 20
+    ),
     # Fuse into a per-rank replica on a layer EPLB does not place; on a layer
     # EPLB places it is fused as routed. Ignored on MegaMoE's MoRI dispatch
     # (MoRI v2 DP + EP, stage 1 not fused) without EPLB, where the shared MLP
