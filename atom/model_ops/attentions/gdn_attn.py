@@ -1764,7 +1764,18 @@ class GDNStateMixin(PoolRowsMixin):
             # leave stale tail entries in the slice -- and a stale tail from a
             # decode step is PAD_SLOT_ID. index_fill_ would read that as "from
             # the end" and park a live, unrelated slot's cursor.
-            live = slot_idx[slot_idx >= 0].to(torch.int64)
+            if envs.ATOM_REPLAYSSM_HOST_PREFILL_PARK:
+                # The same slots from this step's host copy (what `stage_prefill`
+                # uploaded), through pinned memory: a boolean mask on the device
+                # tensor is a `nonzero`, which waits for every forward queued
+                # before it, so the host could never prepare a prefill step
+                # ahead of the GPU.
+                host = self.non_spec_state_indices_tensor.np[:num_reqs]
+                live = torch.from_numpy(host[host >= 0].astype(np.int64))
+                if write_pos.is_cuda:
+                    live = live.pin_memory().to(write_pos.device, non_blocking=True)
+            else:
+                live = slot_idx[slot_idx >= 0].to(torch.int64)
             write_pos.index_fill_(0, live, -1)
             return
 
