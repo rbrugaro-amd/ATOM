@@ -184,7 +184,45 @@ SUPPORTED_TP = (8,)
 # serves a plain decode or a verify up to its own bound
 # (``dsa_indexer.kernel.unfit``); a wider step runs the layer's own indexer.
 TOKEN_GROUP = 16
-MAX_ROWS = 64
+# The default cap, and the widest one ``ATOM_K3_MONO_MAX_ROWS`` may ask for.
+#
+# 64 rows is four token groups, which is where the kernels stopped fitting as
+# built. Four assumptions held only up to it:
+#
+#   * each group's AttnRes seam took its own block of 56 CTAs (K1's ``build``,
+#     K2's ``stage_attnres_far``), and 4 x 56 of the 256 CTAs is the last fit;
+#   * so did each group's up-projection in K2 (``moe.run_up``, 56 tasks);
+#   * K2's down stage folded its (token, row pair) items in one pass of the
+#     block's 512 threads (``moe.stage_down``): 8 a token, 64 tokens;
+#   * K2's LDS (stage union + route table + reduce rows) held 64 rows of the
+#     MXFP4 latent with ~1 KB to spare; 80 would take ~189 KB of 160 KiB.
+#
+# Past 64 (up to ``WIDE_MAX_ROWS``) a step has a fifth group: its AttnRes and
+# its up run on the first group's CTAs once that group's are done
+# (``kda.ares_span``, ``moe.UP_SPANS``), the down fold is strided, and K2's ug
+# stage reads the latent of rows ``LDS_LATENT_ROWS`` .. from the peer buffer
+# it was gathered into (``moe.ug_tile``'s ``peer`` tiles). Every build of 64
+# rows or fewer is unchanged (code objects byte-identical). 80 is 16 DSpark
+# verifies of 5 tokens.
+DEFAULT_MAX_ROWS = 64
+WIDE_MAX_ROWS = 80
+# the latent rows K2 holds in LDS; a wider step's others stay in the peer buffer
+LDS_LATENT_ROWS = 64
+
+
+def max_rows(value: int | None = None) -> int:
+    """The row cap: ``value``, else ``ATOM_K3_MONO_MAX_ROWS``, checked to be
+    in ``1 .. WIDE_MAX_ROWS``."""
+    rows = envs.ATOM_K3_MONO_MAX_ROWS if value is None else value
+    if not 0 < rows <= WIDE_MAX_ROWS:
+        raise ValueError(
+            f"ATOM_K3_MONO_MAX_ROWS={rows}: Kimi-K3 mono serves 1 .. "
+            f"{WIDE_MAX_ROWS} rows"
+        )
+    return rows
+
+
+MAX_ROWS = max_rows()
 
 
 def groups(s: int) -> int:

@@ -130,6 +130,16 @@ assert NA + GEMV_CTAS <= BLOCKS and NA == 8 * GSL
 # GEMV streams each weight slab once for every group (``group_view``); a
 # token's arithmetic is the 16-row build's, so its outputs are too.
 TG = TOKEN_GROUP
+# The 56-CTA blocks token groups' AttnRes seams run side by side on (4 of the
+# 256 CTAs): group g on block ``ares_span(g)``. Up to 64 rows every group has
+# its own; a fifth group (65 .. 80 rows) runs on block 0 after group 0's.
+ARES_SPANS = BLOCKS // NA
+
+
+def ares_span(g: int) -> int:
+    """Token group g's AttnRes block: CTAs ``NA * ares_span(g)`` .., after the
+    groups before it on the same block (g - ``ARES_SPANS``, ..)."""
+    return g % ARES_SPANS
 
 
 def seam_moves(c):
@@ -1695,7 +1705,8 @@ def build(key: KdaPreBuild):
     # per-token stages and the x staging hold one token group (``TG``)
     G = groups(s)
     sg = min(s, TG)
-    assert NA * G <= BLOCKS, "a token group's AttnRes a 56-CTA block"
+    # every group's XRDY polled at once (``gemv_groups``), a thread a flag
+    assert NA * G <= THREADS, "every token group's XRDY flags in one poll"
     # The x staging holds one slab of the row at a time; at S <= 8 that is the
     # whole row and the single-slab path is what this kernel has always run.
     plan = slab_plan(sg)
@@ -1877,12 +1888,18 @@ def build(key: KdaPreBuild):
         on, tls = key.timeline, lds.tls.ptr
         c["on"], c["tls"] = on, tls
         stamp_begin(on, tls, tid, TL_POINTS)
-        # token group g's AttnRes on CTAs 56 g ..: the groups side by side; the
-        # GEMV waits for every group's x (XRDY, NA a group) before its first
-        # unit (``gemv_groups``)
+        # token group g's AttnRes on CTAs 56 ares_span(g) ..: the groups side by
+        # side, a fifth after the first on its CTAs; the GEMV waits for every
+        # group's x (XRDY, NA a group) before its first unit (``gemv_groups``).
+        # Nothing a group's AttnRes waits on comes after it on any CTA, so the
+        # later group on a block cannot hold up the earlier.
         for g in range_constexpr(G):
-            if (bid >= NA * g) & (bid < NA * (g + 1)):
-                attnres(group_view(c, g), bid - NA * g, group_rows(s, g), on, tls)
+            span = ares_span(g)
+            if (bid >= NA * span) & (bid < NA * (span + 1)):
+                if const_expr(g >= ARES_SPANS):
+                    # the earlier group's LDS readers done
+                    gpu.barrier()
+                attnres(group_view(c, g), bid - NA * span, group_rows(s, g), on, tls)
         if const_expr(G > 1):  # noqa: SIM102
             if bid >= NA:
                 enter_stage("k1.gemv")

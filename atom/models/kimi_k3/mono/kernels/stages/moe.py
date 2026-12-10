@@ -53,7 +53,7 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T, as_ir_value
 
-from atom.models.kimi_k3.mono.config import group_rows, groups
+from atom.models.kimi_k3.mono.config import LDS_LATENT_ROWS, group_rows, groups
 from atom.models.kimi_k3.mono.kernels import token_groups
 from atom.models.kimi_k3.mono.kernels.attention.kda import TG
 from atom.mono.device import gemv, queue, route
@@ -68,6 +68,7 @@ from atom.mono.device.mx import (
 )
 from atom.mono.device.ops import (
     CM_DEV,
+    ballot,
     bf2_f32,
     bf16_round,
     bf_hi,
@@ -145,6 +146,7 @@ G_TASKS = 2 * SI // ROWS  # 96
 SD_TASKS = HIDDEN // ROWS  # 448
 UP_N = HIDDEN // TP  # 896 columns a rank up-projects
 UP_TASKS = UP_N // ROWS  # 56
+UP_SPANS = BLOCKS // UP_TASKS  # 4: token groups whose up runs side by side
 LN_TASKS = LAT // 128  # 28
 LN0 = 56  # lnorm's CTAs (a task's second half, ``ln_halves``: from 0)
 LN_HALVES_MAX = 2
@@ -189,6 +191,12 @@ def max_u(s: int) -> int:
     writes slot ``off`` from a scan over all ``E`` flags and nothing clamps
     it: ``expert`` must hold this many."""
     return min(s * TOPK, E)
+
+
+def lds_latent_rows(s: int) -> int:
+    """The latent rows an s-row step holds in LDS (``load_latq``); ug reads the
+    rest from the peer buffer (``ug_tile``'s ``peer`` tiles)."""
+    return min(s, LDS_LATENT_ROWS)
 
 
 def mask_words(s: int) -> int:
@@ -807,8 +815,11 @@ def load_latq(c):
     """Every rank's quantized latent (LATQ words, LATSC codes, ``latent_out``)
     -> LDS: a thread a (token, 32-block), its four words and its code; the
     codes packed four a word (a 128-column step's, block 4 st + b in byte b),
-    so that 64 rows of the latent fit LDS."""
+    so that 64 rows of the latent fit LDS. Past ``LDS_LATENT_ROWS`` rows the
+    later rows' words are polled (landed before any ug task reads them from
+    the peer buffer, ``ug_tile``) but not stored; every row's codes are."""
     s, tid = c["S"], c["tid"]
+    lq = lds_latent_rows(s)
     nblk = s * (LAT // 32)
     for i in range_constexpr((nblk + THREADS - 1) // THREADS):
         b = fx.min(tid + THREADS * i, nblk - 1)
@@ -825,8 +836,13 @@ def load_latq(c):
         # multiples of 4): their codes, each in its byte, summed across them
         packed = butterfly(got[4][0] << ((kb % 4) * 8), (1, 2))
         if tid + THREADS * i < nblk:
-            for q in range_constexpr(4):
-                fx.ptr_store(got[q][0], c["latq"] + (w0 + q))
+            if const_expr(lq < s):
+                if t < lq:
+                    for q in range_constexpr(4):
+                        fx.ptr_store(got[q][0], c["latq"] + (w0 + q))
+            else:
+                for q in range_constexpr(4):
+                    fx.ptr_store(got[q][0], c["latq"] + (w0 + q))
             if kb % 4 == 0:
                 fx.ptr_store(packed, c["latsc"] + (t * (LAT // 128) + kb // 4))
     gpu.barrier()
@@ -923,25 +939,82 @@ def stage_ug(c, task, ops):
     slot = task // UG_GROUPS
     first = fx.ptr_load(rt["first"] + slot)
     count = uniform(fx.ptr_load(rt["first"] + slot + 1) - first)
+    lq = lds_latent_rows(c["S"])
     if const_expr(c["S"] <= TG):
         # a token picks an expert once: at most S picks a slot
         ug_tile(c, task, ops, first, count)
-    else:
+    elif const_expr(lq == c["S"]):
         j0 = fx.Int32(0)
         while j0 < count:
             ug_tile(c, task, ops, first + j0, count - j0)
             j0 = j0 + TG
+    else:
+        # the slot's picks of rows held in LDS, then of the rest: a slot's
+        # picks are in token order, so the first ``lo`` are the LDS rows'
+        lo = lds_picks(c, first, count, lq)
+        j0 = fx.Int32(0)
+        while j0 < lo:
+            ug_tile(c, task, ops, first + j0, lo - j0)
+            j0 = j0 + TG
+        j1 = lo
+        while j1 < count:
+            ug_tile(c, task, ops, first + j1, count - j1, peer=True)
+            j1 = j1 + TG
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
     if c["tid"] == 0:
         c["put"](c["ugf"], task, 1)
 
 
+def lds_picks(c, first, count, lq):
+    """How many of a slot's ``count`` picks from ``first`` (token order,
+    ``load_route``) are of rows below ``lq``, the rows ``load_latq`` holds in
+    LDS: two picks a lane (a slot has at most S <= 128 picks), counted by
+    ballot. Wave-uniform."""
+    assert c["S"] <= 128
+    lane, order = c["lane"], c["rt"]["order"]
+    last = count - 1
+    bound = fx.Int32(lq * TOPK)  # pick ids t 16 + k: t < lq
+    p0 = fx.ptr_load(order + first + fx.min(lane, last))
+    p1 = fx.ptr_load(order + first + fx.min(lane + 64, last))
+    n0 = popcount(ballot((lane < count) & (p0 < bound)))
+    n1 = popcount(ballot((lane + 64 < count) & (p1 < bound)))
+    return uniform(n0 + n1)
+
+
+def latq_peer_words(c, t, st, kb):
+    """Token t's latent words 16 st + 4 kb .. + 3 (an MFMA B operand) from this
+    rank's LATQ peer region, where every rank's ``latent_out`` put them: two
+    16-byte loads of two (word, tag) pairs, at the region's scope. Every word
+    was polled landed by this CTA's ``load_latq`` (past its barrier), and no
+    rank can put the next layer's latent before this one's down stage has
+    waited for every ug flag, so the words are this launch's and are loaded
+    once, not polled."""
+    lat = c["peer"]["latq_own"]
+    w0 = t * (LAT // 8) + st * 16 + kb * 4
+    halves = [
+        fx.Vector(
+            bo.buffer_load(
+                rsrc(lat.base),
+                lat.at((w0 + 2 * h) * 2),
+                vec_width=4,
+                dtype=T.i32,
+                cache_modifier=lat.cache_modifier,
+            )
+        )
+        for h in range(2)
+    ]
+    return fx.Vector.from_elements(
+        [halves[0][0], halves[0][2], halves[1][0], halves[1][2]], fx.Int32
+    )
+
+
 @traced
-def ug_tile(c, task, ops, first, count):
+def ug_tile(c, task, ops, first, count, peer=False):
     """``stage_ug``'s pass over the picks at first .. first + min(count, 16)
     (pick order, ``load_route``): a pick an MFMA column, its token's latent row
-    from LDS; the epilogue writes each pick's INTER row."""
+    from LDS (``peer``: from the peer buffer, ``latq_peer_words``, for rows
+    past ``LDS_LATENT_ROWS``); the epilogue writes each pick's INTER row."""
     tid, lane, wave, red = c["tid"], c["lane"], c["wave"], c["red"]
     rt = c["rt"]
     g = task % UG_GROUPS
@@ -957,12 +1030,15 @@ def ug_tile(c, task, ops, first, count):
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
     for i in range_constexpr(len(steps)):
         st = steps[i]
-        bw = fx.Vector(
-            fx.ptr_load(
-                c["latq"] + (t * (LAT // 8) + st * 16 + kb * 4),
-                result_type=fx.Vector.make_type(4, fx.Int32),
+        if const_expr(peer):
+            bw = latq_peer_words(c, t, st, kb)
+        else:
+            bw = fx.Vector(
+                fx.ptr_load(
+                    c["latq"] + (t * (LAT // 8) + st * 16 + kb * 4),
+                    result_type=fx.Vector.make_type(4, fx.Int32),
+                )
             )
-        )
         sb = (fx.ptr_load(c["latsc"] + (t * (LAT // 128) + st)) >> (kb * 8)) & 0xFF
         # the code's byte (st % 2) 2 + rg % 2 of the word; rg % 2 is the wave's
         sa = (sw[i // 2] >> ((st % 2) * 16 + (rg % 2) * 8)) & 0xFF
@@ -1182,29 +1258,37 @@ def stage_down(c, rgd, nu, ops0):
         b0 = nb
         ops = ops_n
     gpu.barrier()
-    if tid < (ROWS // 2) * s:
-        rp = tid % (ROWS // 2)
-        tt = tid // (ROWS // 2)
-        y0 = fx.Float32(0.0)
-        y1 = fx.Float32(0.0)
-        for k in range_constexpr(TOPK):
-            y0 = bf16_round(
-                y0 + fx.ptr_load(c["contrib"] + ((tt * TOPK + k) * ROWS + 2 * rp))
-            )
-            y1 = bf16_round(
-                y1 + fx.ptr_load(c["contrib"] + ((tt * TOPK + k) * ROWS + 2 * rp + 1))
-            )
-        # to the owner of these columns' lnorm task alone (``lat_owner``)
-        task = rgd // (128 // ROWS)
-        for p in range_constexpr(TP):
-            if lat_owner(task) == p:
-                c["put_bf"](
-                    c["peer"]["latr"][p],
-                    group_row(c["rank"], tt, s) * LAT_OWN
-                    + (rgd - lat_first(p) * (128 // ROWS)) * ROWS
-                    + 2 * rp,
-                    [y0, y1],
+    # a thread a (token, row pair): one pass up to 64 rows, strided past
+    n = (ROWS // 2) * s
+    for i in range_constexpr(passes(n)):
+        if const_expr(i == 0):
+            e = tid
+        else:
+            e = tid + THREADS * i
+        if e < n:
+            rp = e % (ROWS // 2)
+            tt = e // (ROWS // 2)
+            y0 = fx.Float32(0.0)
+            y1 = fx.Float32(0.0)
+            for k in range_constexpr(TOPK):
+                y0 = bf16_round(
+                    y0 + fx.ptr_load(c["contrib"] + ((tt * TOPK + k) * ROWS + 2 * rp))
                 )
+                y1 = bf16_round(
+                    y1
+                    + fx.ptr_load(c["contrib"] + ((tt * TOPK + k) * ROWS + 2 * rp + 1))
+                )
+            # to the owner of these columns' lnorm task alone (``lat_owner``)
+            task = rgd // (128 // ROWS)
+            for p in range_constexpr(TP):
+                if lat_owner(task) == p:
+                    c["put_bf"](
+                        c["peer"]["latr"][p],
+                        group_row(c["rank"], tt, s) * LAT_OWN
+                        + (rgd - lat_first(p) * (128 // ROWS)) * ROWS
+                        + 2 * rp,
+                        [y0, y1],
+                    )
     gpu.barrier()
 
 
@@ -1484,11 +1568,17 @@ def stage_lnorm(c, j, h=0):
 
 @traced
 def run_up(c, bid):
-    """Up task j of token group g on CTA 56 g + j: a step's groups side by
-    side, on CTAs that wait for the latent norm anyway."""
+    """Up task j of token group g on CTA 56 span + j (span = g % 4): a step's
+    groups side by side, on CTAs that wait for the latent norm anyway; a
+    fifth group (65 .. 80 rows) after the first on CTAs 0 .., whose up waits
+    on nothing a later group's produces."""
     for g in range_constexpr(groups(c["S"])):
-        if (bid >= UP_TASKS * g) & (bid < UP_TASKS * (g + 1)):
-            stage_up(group_view(c, g), bid - UP_TASKS * g, ln_halves_of(c["S"], g))
+        span = g % UP_SPANS
+        if (bid >= UP_TASKS * span) & (bid < UP_TASKS * (span + 1)):
+            if const_expr(g >= UP_SPANS):
+                gpu.barrier()  # the earlier group's LDS readers done
+            hs = ln_halves_of(c["S"], g)
+            stage_up(group_view(c, g), bid - UP_TASKS * span, hs)
 
 
 @traced
@@ -1612,7 +1702,7 @@ def mask_lds(s: int):
 def ug_lds(s: int):
     @fx.struct
     class UgLds:
-        latq: fx.Array[fx.Int32, s * LAT // 8, 16]
+        latq: fx.Array[fx.Int32, lds_latent_rows(s) * LAT // 8, 16]
         latsc: fx.Array[fx.Int32, s * LAT // 128, 16]
         av: fx.Array[fx.Float32, THREADS, 16]
 

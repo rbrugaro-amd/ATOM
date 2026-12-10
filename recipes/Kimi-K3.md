@@ -115,9 +115,14 @@ The log names a declined row count once per distinct count (`Kimi-K3 mono
 decode declined a step: 72 rows > the 64-row buffers`), so the number of such
 lines is the number of distinct widths turned away, not the number of steps.
 
-The 64-row cap and K2 on the 24 full-attention (MLA) layers are fixed; there is
-no switch for either. Only `ATOM_MONO_ENABLE=0` turns them off, and it turns
-off mono on the KDA layers with them. The peer buffer is about 10 MB a rank for
+`ATOM_K3_MONO_MAX_ROWS` raises the cap to at most 80 rows (16 verifies of a
+4-draft DSpark): past 64 a step has a fifth token group, whose AttnRes runs on
+the first group's CTAs after that group's, and K2 reads the latent of rows 64
+and up from the peer buffer, since 80 rows of it do not fit LDS. Builds of 64
+rows or fewer are unchanged, and the peer buffer grows with the cap. K2 on the
+24 full-attention (MLA) layers is fixed; there is no switch for it. Only
+`ATOM_MONO_ENABLE=0` turns it off, and it turns off mono on the KDA layers
+with it. The peer buffer is about 10 MB a rank for
 K2 at 64 rows, plus the DSA indexer's regions past it, zeroed at every step.
 What follows was measured when the cap went from 8 to 16 rows and K2 came to
 the MLA layers:

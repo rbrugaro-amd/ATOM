@@ -792,6 +792,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # because no DCP decode behind a connector has been measured on mono yet.
     "ATOM_K3_MONO_DCP_PD_DECODE": lambda: os.getenv("ATOM_K3_MONO_DCP_PD_DECODE", "0")
     == "1",
+    # Kimi-K3 mono: the widest step (rows) the kernels serve, 1 .. 80
+    # (`kimi_k3/mono/config.max_rows`). Past 64 a step has a fifth token group:
+    # its AttnRes runs after the first group's on the same CTAs, and K2 reads
+    # the latent of rows 64 .. from the peer buffer, not LDS. 80 is 16 DSpark
+    # verifies of 5 tokens. Read once, when the config module is imported.
+    "ATOM_K3_MONO_MAX_ROWS": lambda: int(os.getenv("ATOM_K3_MONO_MAX_ROWS", "64")),
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8

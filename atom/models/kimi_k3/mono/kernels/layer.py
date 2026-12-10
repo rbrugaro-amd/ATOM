@@ -31,16 +31,19 @@ from dataclasses import dataclass, field
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64
 
+from atom.models.kimi_k3.mono.config import DEFAULT_MAX_ROWS
 from atom.models.kimi_k3.mono.kernels.attention import back as k2a
 from atom.models.kimi_k3.mono.kernels.attention.kda import (
     _SOURCES,
+    ARES_SPANS,
     COLS,
     HIDDEN,
     NA,
     TG,
+    ares_span,
     groups,
     slice_compute,
     slice_loads,
@@ -240,11 +243,28 @@ def stage_attnres(c, task, g, on, tls):
 
 @traced
 def stage_attnres_far(c, bid, on, tls):
-    """CTA bid's AttnRes task of the groups past the first (CTAs 56 .., after
-    their o_proj, before their early GEMV: that waits for every group's x)."""
+    """CTA bid's AttnRes task of the groups on blocks past the first (CTAs
+    56 .., after their o_proj, before their early GEMV: that waits for every
+    group's x). The first block's groups are ``stage_attnres_near``'s."""
     for g in range_constexpr(1, c["G"]):
-        if (bid >= NA * g) & (bid < NA * (g + 1)):
-            stage_attnres(c, bid - NA * g, g, on, tls)
+        span = ares_span(g)
+        if const_expr(span > 0):  # noqa: SIM102
+            if (bid >= NA * span) & (bid < NA * (span + 1)):
+                if const_expr(g >= ARES_SPANS):
+                    gpu.barrier()  # the earlier group's LDS readers done
+                stage_attnres(c, bid - NA * span, g, on, tls)
+
+
+@traced
+def stage_attnres_near(c, bid, on, tls):
+    """CTA bid's (< NA) AttnRes tasks of the groups past the first on its
+    block (a fifth group, 65 .. 80 rows: ``ares_span``), after group 0's.
+    Group 0's AttnRes waits on nothing a later group produces, so the routes
+    and the early GEMVs, which wait for every group's x, wait one seam longer
+    and no CTA waits on itself."""
+    for g in range_constexpr(ARES_SPANS, c["G"], ARES_SPANS):
+        gpu.barrier()  # the earlier group's LDS readers done
+        stage_attnres(c, bid, g, on, tls)
 
 
 @traced
@@ -258,6 +278,33 @@ def stage_routes(c, bid):
     stamp(c["tl_on"], c["tls"], c["tid"], 10)
 
 
+def xl_bf16(s: int) -> int:
+    """``xl``'s bf16 elements at s rows: the early GEMVs' x slabs, the shared
+    down's h rows of every group (``load_h``), up's LN rows of a group
+    (``stage_up``) and o_proj's core rows of a group (``load_core``).
+
+    Up to ``DEFAULT_MAX_ROWS`` it is sized as it always was, for the widest
+    early slab at one group's rows (one slab, the whole slice, up to 8 rows),
+    which also holds the rest. Past that a step has 5 groups and the early
+    GEMVs stage a column group of a token group at a time
+    (``k2b.early_units``), so ``xl`` is what its widest user needs: the h
+    rows. The early slab no longer fits beside the route table."""
+    sg = min(s, TG)
+    h_rows = s * (k2b.SI + gemv.LDS_PAD)
+    if s <= DEFAULT_MAX_ROWS:
+        xcols = max(gemv.slab_width(k2b.early_shape(kind)[0], sg) for kind in (0, 1, 2))
+        # the shared down's h rows of every group are in ``xl`` at once
+        assert h_rows <= sg * (xcols + gemv.LDS_PAD)
+        return sg * (xcols + gemv.LDS_PAD)
+    assert groups(s) > 1
+    return max(
+        h_rows,
+        2 * TG * (gemv.KGROUP + gemv.LDS_PAD),  # ``early_units``' two buffers
+        TG * (k2b.LAT + gemv.LDS_PAD),  # ``stage_up``
+        TG * (k2a.OK + gemv.LDS_PAD),  # ``load_core``
+    )
+
+
 @builds(K2Build, ABI)
 def build(key: K2Build):
     s, ns = key.tokens, key.nblocks + 1
@@ -267,12 +314,7 @@ def build(key: K2Build):
     G, sg = groups(s), min(s, TG)
     # every group's XRDY flags polled at once (``early_compute``)
     assert s >= 1 and NA * G <= THREADS
-    # the early GEMVs stage their K slice a slab at a time; ``xl`` holds the
-    # widest slab any of the three kinds asks for (one slab, i.e. the whole
-    # slice, at every row count up to 8)
-    xcols = max(gemv.slab_width(k2b.early_shape(kind)[0], sg) for kind in (0, 1, 2))
-    # the shared down's h rows of every group are in ``xl`` at once
-    assert s * (k2b.SI + gemv.LDS_PAD) <= sg * (xcols + gemv.LDS_PAD)
+    xl_words = xl_bf16(s) // 2
     lay = scratch_layout(key)
     plain_lay = plain_layout(key)
     play = peer_layout(s)
@@ -280,7 +322,7 @@ def build(key: K2Build):
 
     @fx.struct
     class EarlyLds:
-        xl: fx.Array[fx.Int32, sg * (xcols + gemv.LDS_PAD) // 2, 16]
+        xl: fx.Array[fx.Int32, xl_words, 16]
 
     @fx.struct
     class AttnLds:
@@ -481,6 +523,7 @@ def build(key: K2Build):
             enter_stage("k2.o")
             stage_oproj(c, o_slot(bid))
             stage_attnres(c, bid, 0, on, tls)
+            stage_attnres_near(c, bid, on, tls)
             stamp(on, tls, tid, 13)
             stage_routes(c, bid)
         if bid >= NA:
