@@ -476,6 +476,14 @@ class KimiSparseMoeBlock(nn.Module):
             and self.tp_size == _MOE_ROW_SHARD_TP_SIZE
             and not tbo_enabled
         )
+        # Row tail: shared experts and their reduce-scatter on alt_stream,
+        # overlapped with router -> latent down -> routed experts.
+        self._row_tail_shared_overlap = (
+            self.row_shardable
+            and self.alt_stream is not None
+            and envs.ATOM_K3_ROW_TAIL_SHARED_OVERLAP
+            and self.experts.allows_concurrent_shared_stream
+        )
         if self._use_dual_stream:
             # Register self so `maybe_dual_stream_split_forward` can look this module up
             # by prefix from static_forward_context (the op is Dynamo-opaque).
@@ -620,12 +628,32 @@ class KimiSparseMoeBlock(nn.Module):
         prefix_rows: torch.Tensor,
     ) -> torch.Tensor:
         """Scatter routed/shared partials, normalize and project local rows,
-        fold prefix/routed/shared in FP32, then cast once and gather."""
+        fold prefix/routed/shared in FP32, then cast once and gather.
+
+        With `_row_tail_shared_overlap` the shared experts and their
+        reduce-scatter run on `alt_stream` while the main stream runs the
+        router, latent down-projection and routed experts. The shared
+        reduce-scatter is then issued before the routed one on every rank,
+        and the main stream waits for it before its own, so collectives on
+        the TP communicator never run concurrently. Same kernels, same
+        inputs: the result is unchanged."""
+        overlap = getattr(self, "_row_tail_shared_overlap", False)
+        if overlap:
+            current = torch.cuda.current_stream()
+            alt = self.alt_stream
+            alt.wait_stream(current)
+            with torch.cuda.stream(alt):
+                shared_output = rows.scatter(self.shared_experts(hidden_states))
         router_logits = self.gate(hidden_states)
         routed_input = self.routed_expert_down_proj(hidden_states)
         routed_output = self.experts(routed_input, router_logits)
+        if overlap:
+            # hidden_states (read on alt) is freed on `current`, after this.
+            current.wait_stream(alt)
+            shared_output.record_stream(current)
         routed_output = self._apply_routed_norm_and_up_proj(rows.scatter(routed_output))
-        shared_output = rows.scatter(self.shared_experts(hidden_states))
+        if not overlap:
+            shared_output = rows.scatter(self.shared_experts(hidden_states))
         # Match apply_attn_res's order without mutating the caller's prefix.
         output = prefix_rows.to(dtype=torch.float32, copy=True)
         output.add_(routed_output)
