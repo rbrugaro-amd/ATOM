@@ -10,8 +10,12 @@ import numpy as np
 import pytest
 import torch
 
-from atom.model_ops.attentions.gdn_attn import GDNStateMixin
-from atom.utils import envs
+if not torch.cuda.is_available():
+    # gdn_attn's import probes the GPU arch (aiter Triton), as the other GDN tests.
+    pytest.skip("gdn_attn needs a GPU to import", allow_module_level=True)
+
+from atom.model_ops.attentions.gdn_attn import GDNStateMixin  # noqa: E402
+from atom.utils import envs  # noqa: E402
 
 
 def _builder(slots, num_slots=8):
