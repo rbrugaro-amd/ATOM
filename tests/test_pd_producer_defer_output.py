@@ -38,7 +38,6 @@ from atom.model_engine.prefill_delayer import PrefillDecision
 from atom.model_engine.scheduler import (
     DecodeScheduler,
     ProducerHoldWatch,
-    ScheduledBatch,
     ScheduledBatchOutput,
     Scheduler,
     defers_output,
@@ -975,7 +974,6 @@ def _middle_chunk_runner(runner_mod, processor, monkeypatch):
     model, the KV hooks and the forward context stood in for."""
     runner = object.__new__(runner_mod.ModelRunner)
     runner.tokenID_processor = processor
-    runner._settle_outputs = None
     runner.spec_status_deferred = False
     for name in (
         "_advance_forward_vars",
@@ -1042,7 +1040,6 @@ def test_take_prev_output_is_off_when_undeferred(processor):
 def test_flush_deferred_output_is_empty_when_nothing_is_owed(runner_mod, processor):
     runner = object.__new__(runner_mod.ModelRunner)
     runner.tokenID_processor = processor
-    runner._settle_outputs = None
     out = runner.flush_deferred_output()
     assert out.req_ids == [] and out.token_ids == []
     processor.prepare_sampled_ids(
@@ -1051,38 +1048,6 @@ def test_flush_deferred_output_is_empty_when_nothing_is_owed(runner_mod, process
     out = runner.flush_deferred_output()
     assert out.req_ids == [10] and out.token_ids == [(5,)]
     assert out.is_deferred_out is True and out.get_idx(10) == 0
-
-
-def test_a_flush_settles_the_ids_it_hands_out(runner_mod, processor):
-    """A flush is a hand-out like `postprocess`'s: the step override's guard
-    (gfx1250 `OutputGuard`) checks the ids' step before they leave, and counts
-    the hand-out. Nothing owed, nothing handed out, nothing settled."""
-    runner = object.__new__(runner_mod.ModelRunner)
-    runner.tokenID_processor = processor
-    settled = []
-    runner._settle_outputs = settled.append
-    assert runner.flush_deferred_output().req_ids == []
-    assert settled == []
-    processor.prepare_sampled_ids(
-        _batch([10]), _FakeGpuTensor(torch.tensor([5], dtype=torch.int32)), mock.Mock()
-    )
-    out = runner.flush_deferred_output()
-    assert out.req_ids == [10] and settled == [True]
-
-
-def test_a_timed_out_step_s_ids_do_not_leave_through_a_flush(runner_mod, processor):
-    runner = object.__new__(runner_mod.ModelRunner)
-    runner.tokenID_processor = processor
-
-    def settle(deferred):
-        raise RuntimeError("stale step")
-
-    runner._settle_outputs = settle
-    processor.prepare_sampled_ids(
-        _batch([10]), _FakeGpuTensor(torch.tensor([5], dtype=torch.int32)), mock.Mock()
-    )
-    with pytest.raises(RuntimeError, match="stale step"):
-        runner.flush_deferred_output()
 
 
 # ── Runner: the state copy behind its final chunk, and the events' lifetime ─
@@ -1108,12 +1073,10 @@ def _relocating_runner(runner_mod, monkeypatch, ready):
     runner = object.__new__(runner_mod.ModelRunner)
     runner.device = "cuda:0"
     runner._final_chunk_ready = ready
-    runner._final_chunk_released = []
     calls = []
     runner.attn_metadata_builder = SimpleNamespace(
         state_owner=None,
         relocate_state_slots=lambda pairs: calls.append(("copy", entered[-1], pairs)),
-        release_requests=lambda ids: calls.append(("release", ids)),
     )
     runner._kv_pool_memory = lambda: SimpleNamespace(writes_issued=lambda: None)
     connector = SimpleNamespace(
@@ -1185,18 +1148,15 @@ def test_a_final_chunk_s_event_orders_its_state_copy(runner_mod, monkeypatch):
 def test_a_deferred_producer_runner_asks_for_finished_requests(
     runner_mod, kv, pp, slots, keeps
 ):
-    """Its final-chunk events are per-request state: the runner reports it
-    keeps some (`keeps_request_state`), so the engine sends `release_requests`
-    and the map does not grow for the life of the server, even when the
-    attention builder keeps none."""
+    """A deferred producer with state transfer slots keeps its final-chunk
+    events (bounded, `_FINAL_CHUNK_READY_MAX`); nothing else does."""
     runner = object.__new__(runner_mod.ModelRunner)
-    runner.attn_metadata_builder = SimpleNamespace(keeps_request_state=lambda: False)
+    runner.attn_metadata_builder = SimpleNamespace()
     config = SimpleNamespace(
         state_transfer_slots=slots, kv_transfer_config=kv, pipeline_parallel_size=pp
     )
     runner._bind_state_transfer_slots(config)
     assert (runner._final_chunk_ready == {}) is keeps
-    assert runner._keeps_request_state() is keeps
     relocating = (
         runner.process_kvconnector_output
         == runner._process_kvconnector_output_relocating
@@ -1204,76 +1164,59 @@ def test_a_deferred_producer_runner_asks_for_finished_requests(
     assert relocating is bool(slots)
 
 
-def test_a_released_requests_event_survives_until_its_copy(runner_mod, monkeypatch):
-    """`release_requests` comes with the postprocess that finished the
-    request, before the metadata that relocates its copy: dropping its event
-    there would put the copy behind the whole queued step again. It is
-    dropped at the next forward instead, after that relocation."""
-    handed_off, aborted = object(), object()
-    runner, connector, _main, side, calls = _relocating_runner(
-        runner_mod, monkeypatch, {7: handed_off, 9: aborted}
-    )
-    runner.release_requests([], [], [7, 9])
-    assert ("release", [7, 9]) in calls
-    assert set(runner._final_chunk_ready) == {7, 9}
-    # The next step's metadata relocates 7's copy behind its own final chunk.
-    runner._relocate_behind_final_chunks(connector, {7: (3, 60)})
-    side.wait_event.assert_called_once_with(handed_off)
-    side.wait_stream.assert_not_called()
-    # The next forward drops what was released before it (9 never staged).
-    decode = SimpleNamespace(total_seqs_num=1, total_seqs_num_prefill=0)
-    runner._record_kv_cache_ready(decode)
-    assert runner._final_chunk_ready == {} and runner._final_chunk_released == []
-
-
-def test_a_dp_dummy_keeps_a_released_requests_event(runner_mod, monkeypatch):
-    """Under DP an idle flush can finish a held request (release) and a dummy
-    forward follows before the step that relocates its copy: the dummy has
-    no requests and keeps the event, so the copy still waits on its final
-    chunk only. The next forward with requests drops it."""
-    final = object()
+def test_an_event_never_relocated_ages_out(runner_mod, monkeypatch):
+    """This tree has no `release_requests` RPC: the relocation takes a
+    request's event, and one never relocated (aborted, no handoff) is dropped
+    once `_FINAL_CHUNK_READY_MAX` newer final chunks were recorded."""
     runner, connector, _main, side, _calls = _relocating_runner(
-        runner_mod, monkeypatch, {7: final}
+        runner_mod, monkeypatch, {}
     )
-    runner.release_requests([], [], [7])
-    # As `dummy_execution` builds it.
-    dummy = ScheduledBatch(seqs={}, num_scheduled_tokens=[], total_tokens_num=0)
-    runner._record_kv_cache_ready(dummy)
-    assert runner._final_chunk_ready == {7: final}
-    assert runner._final_chunk_released == [7]
-    runner._relocate_behind_final_chunks(connector, {7: (3, 60)})
-    side.wait_event.assert_called_once_with(final)
-    side.wait_stream.assert_not_called()
-    runner._record_kv_cache_ready(
-        SimpleNamespace(total_seqs_num=1, total_seqs_num_prefill=0)
-    )
-    assert runner._final_chunk_released == []
+
+    class _Event:
+        def record(self):
+            pass
+
+    monkeypatch.setattr(torch.cuda, "Event", _Event)
+    monkeypatch.setattr(runner_mod, "get_kvconnector", lambda: connector)
+    monkeypatch.setattr(runner, "_FINAL_CHUNK_READY_MAX", 3, raising=False)
+
+    def final(*req_ids):
+        runner._record_kv_cache_ready(
+            SimpleNamespace(
+                total_seqs_num=len(req_ids),
+                total_seqs_num_prefill=len(req_ids),
+                req_ids=list(req_ids),
+                is_final_chunk=[True] * len(req_ids),
+            )
+        )
+
+    final(1, 2)
+    final(3)
+    assert list(runner._final_chunk_ready) == [1, 2, 3]
+    event_3 = runner._final_chunk_ready[3]
+    final(4)  # 1 never relocated: aged out
+    assert list(runner._final_chunk_ready) == [2, 3, 4]
+    final(2)  # a re-recorded request becomes the newest
+    assert list(runner._final_chunk_ready) == [3, 4, 2]
+    # A relocation still finds its own event, and takes it.
+    runner._relocate_behind_final_chunks(connector, {3: (3, 60)})
+    side.wait_event.assert_called_once_with(event_3)
+    assert list(runner._final_chunk_ready) == [4, 2]
 
 
-def test_only_requests_with_an_event_are_queued_for_release(runner_mod, monkeypatch):
-    """A request without a final-chunk event (rejected at admission, aborted
-    before its final chunk) has nothing to drop: it is not queued, so a run
-    of such releases with no forward between them cannot grow the queue."""
-    final = object()
-    runner, *_ = _relocating_runner(runner_mod, monkeypatch, {7: final})
-    for rejected in range(100, 110):
-        runner.release_requests([], [], [rejected])
-    assert runner._final_chunk_released == []
-    runner.release_requests([], [], [11, 7])
-    assert runner._final_chunk_released == [7]
-    runner._final_chunk_ready.clear()
-    runner._final_chunk_released.clear()
-    runner.release_requests([], [], [7])
-    assert runner._final_chunk_released == []
-
-
-def test_a_runner_without_the_map_only_releases_the_builder(runner_mod):
+def test_a_runner_without_the_map_records_no_events(runner_mod, monkeypatch):
     runner = object.__new__(runner_mod.ModelRunner)
-    released = []
-    runner.attn_metadata_builder = SimpleNamespace(release_requests=released.append)
-    runner.release_requests([], [], [7])
-    assert released == [[7]]
-    assert runner._final_chunk_ready is None and runner._final_chunk_released == ()
+    runner._kv_pool_memory = lambda: SimpleNamespace(writes_issued=lambda: None)
+    monkeypatch.setattr(runner_mod, "get_kvconnector", lambda: SimpleNamespace())
+    runner._record_kv_cache_ready(
+        SimpleNamespace(
+            total_seqs_num=1,
+            total_seqs_num_prefill=1,
+            req_ids=[7],
+            is_final_chunk=[True],
+        )
+    )
+    assert runner._final_chunk_ready is None
 
 
 # ── EngineCore: the idle flush ──────────────────────────────────────────────
