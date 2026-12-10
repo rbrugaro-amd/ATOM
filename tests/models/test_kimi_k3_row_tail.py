@@ -716,6 +716,245 @@ def test_row_tail_shared_overlap_flag_at_construction(
     assert block._row_tail_shared_overlap is eligible
 
 
+def _local_front(layers):
+    for layer in layers:
+        layer.block_sparse_moe.row_tail_local_front = True
+    return layers
+
+
+@pytest.mark.parametrize("layer_num", [4, 5], ids=["block-closes", "mid-block"])
+@pytest.mark.parametrize("tokens", [4096, 4101])
+def test_row_tail_local_front_keeps_the_layer_bit_for_bit(
+    logged, monkeypatch, tokens, layer_num
+):
+    """ATOM_K3_ROW_TAIL_LOCAL_FRONT: the router gate and the latent
+    down-projection run on this rank's rows, all-gathers bring every row's
+    logits and latent, and the layer output is unchanged."""
+    layers = _layers(layer_num)
+    inputs = _inputs(tokens)
+    plain = logged(lambda rank: layers[rank](None, *(x.clone() for x in inputs)))
+    _local_front(layers)
+    widths = threading.local()
+    group = tp_rows.get_tp_group()
+
+    def all_gather(x, use_custom=False, dim=0):
+        widths.cols.append(x.shape[1])
+        return group.all_gather(x, use_custom=use_custom, dim=dim)
+
+    monkeypatch.setattr(
+        tp_rows,
+        "get_tp_group",
+        lambda: SimpleNamespace(
+            reduce_scatter_tensor=group.reduce_scatter_tensor, all_gather=all_gather
+        ),
+    )
+
+    def forward(rank):
+        widths.cols = []
+        return layers[rank](None, *(x.clone() for x in inputs)), widths.cols
+
+    local = logged(forward)
+    chunk = -(-tokens // WORLD)
+    padded = chunk * WORLD
+    for (want, _), ((got, cols), log) in zip(plain, local):
+        assert all(torch.equal(a, b) for a, b in zip(got, want))
+        assert log == [
+            ("attn_res", tokens),
+            ("attention", tokens),
+            ("reduce_scatter", padded),
+            ("attn_res", chunk),
+            ("gate", chunk),
+            ("all_gather", chunk),
+            ("routed_expert_down_proj", chunk),
+            ("all_gather", chunk),
+            ("all_gather", chunk),
+            ("experts", tokens),
+            ("reduce_scatter", padded),
+            ("routed_expert_norm", chunk),
+            ("routed_expert_up_proj", chunk),
+            ("shared_experts", tokens),
+            ("reduce_scatter", padded),
+            ("all_gather", chunk),
+        ]
+        # Logits, latent, then the MoE input, then the residual.
+        assert cols == [EXPERTS, LATENT, HIDDEN, HIDDEN]
+
+
+def test_local_front_hands_the_experts_contiguous_logits_and_latent(ranks, monkeypatch):
+    """The gathered logits and latent reach the experts contiguous, with
+    every row's own values, pad rows dropped."""
+    w = _weights()
+    tokens = 4101
+    gen = torch.Generator().manual_seed(7)
+    x = torch.randn(tokens, HIDDEN, generator=gen).bfloat16()
+
+    def on_rank(rank):
+        block = _block(w, rank, [])
+        rows = tp_rows.TpRowShard(tokens, WORLD, rank)
+        logits, latent = kimi.row_local_front(
+            block.gate, block.routed_expert_down_proj, rows.shard(x), rows
+        )
+        return logits, latent
+
+    for logits, latent in ranks(on_rank):
+        assert logits.is_contiguous() and latent.is_contiguous()
+        assert logits.shape == (tokens, EXPERTS)
+        assert latent.shape == (tokens, LATENT)
+        torch.testing.assert_close(logits, x @ w["gate"], rtol=0, atol=0)
+        torch.testing.assert_close(latent, x @ w["down"], rtol=0, atol=0)
+
+
+def test_local_front_keeps_fp32_logits(ranks, monkeypatch):
+    """A router that returns FP32 logits next to a BF16 latent: each is
+    gathered in its own dtype, unrounded."""
+    w = _weights()
+    tokens = 4096
+    x = torch.randn(tokens, HIDDEN, generator=torch.Generator().manual_seed(9))
+    x = x.bfloat16()
+
+    def on_rank(rank):
+        block = _block(w, rank, [])
+        block.gate.fn = lambda h: h.float() @ w["gate"].float()
+        rows = tp_rows.TpRowShard(tokens, WORLD, rank)
+        return kimi.row_local_front(
+            block.gate, block.routed_expert_down_proj, rows.shard(x), rows
+        )
+
+    for logits, latent in ranks(on_rank):
+        assert logits.dtype == torch.float32 and latent.dtype == torch.bfloat16
+        torch.testing.assert_close(
+            logits, x.float() @ w["gate"].float(), rtol=0, atol=0
+        )
+        torch.testing.assert_close(latent, x @ w["down"], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("layer_num", [4, 5], ids=["block-closes", "mid-block"])
+@pytest.mark.parametrize("tokens", [4096, 4101])
+def test_row_tail_local_front_with_shared_overlap(
+    logged, monkeypatch, tokens, layer_num
+):
+    """With the shared overlap too, the front gathers are issued before the
+    alt stream forks, so the TP collectives stay serialized; same output."""
+    import contextlib
+
+    layers = _layers(layer_num)
+    inputs = _inputs(tokens)
+    plain = logged(lambda rank: layers[rank](None, *(x.clone() for x in inputs)))
+
+    main = _FakeStream("main")
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a: main)
+
+    @contextlib.contextmanager
+    def on_stream(stream):
+        _events.log.append(("enter", stream.name))
+        yield
+        _events.log.append(("exit", stream.name))
+
+    monkeypatch.setattr(torch.cuda, "stream", on_stream)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, s: None)
+    for layer in _local_front(layers):
+        moe = layer.block_sparse_moe
+        moe.alt_stream = _FakeStream("alt")
+        moe._row_tail_shared_overlap = True
+    both = logged(lambda rank: layers[rank](None, *(x.clone() for x in inputs)))
+
+    chunk = -(-tokens // WORLD)
+    padded = chunk * WORLD
+    for (want, _), (got, log) in zip(plain, both):
+        assert all(torch.equal(a, b) for a, b in zip(got, want))
+        tail = log[log.index(("attn_res", chunk)) + 1 :]
+        assert tail == [
+            ("gate", chunk),
+            ("all_gather", chunk),
+            ("routed_expert_down_proj", chunk),
+            ("all_gather", chunk),
+            ("all_gather", chunk),
+            ("wait", "alt", "main"),
+            ("enter", "alt"),
+            ("shared_experts", tokens),
+            ("reduce_scatter", padded),
+            ("exit", "alt"),
+            ("experts", tokens),
+            ("wait", "main", "alt"),
+            ("reduce_scatter", padded),
+            ("routed_expert_norm", chunk),
+            ("routed_expert_up_proj", chunk),
+            ("all_gather", chunk),
+        ]
+
+
+@pytest.mark.parametrize("tokens", [4096, 4101])
+def test_row_tail_local_front_on_a_comm_backend(logged, monkeypatch, tokens):
+    """On an ATOM_K3_ROW_TAIL_COMM backend the front gathers go through it
+    too, as the never-quantized `moe_front` site; same output."""
+    layers = _layers(5)
+    inputs = _inputs(tokens)
+    plain = logged(lambda rank: layers[rank](None, *(x.clone() for x in inputs)))
+    _local_front(layers)
+    monkeypatch.setenv("ATOM_K3_ROW_TAIL_COMM", "ca")
+    comms, sites = {}, threading.local()
+
+    def comm_for(group):
+        rank = kimi.get_tensor_model_parallel_rank()
+        if rank not in comms:
+            backend_group = SimpleNamespace(
+                world_size=WORLD,
+                device_communicator=SimpleNamespace(ca_comm=_AlwaysCustom()),
+                reduce_scatter_tensor=group.reduce_scatter_tensor,
+                all_gather=group.all_gather,
+            )
+            comm = tp_row_comm.RowComm(backend_group, "ca", vote=lambda g, ok: ok)
+            all_gather = comm.all_gather
+
+            def logged_all_gather(x, site=tp_row_comm.SITE_RESIDUAL):
+                sites.log.append(site)
+                return all_gather(x, site)
+
+            comm.all_gather = logged_all_gather
+            comms[rank] = comm
+        return comms[rank]
+
+    monkeypatch.setattr(tp_rows, "row_tail_comm", comm_for)
+
+    def forward(rank):
+        sites.log = []
+        return layers[rank](None, *(x.clone() for x in inputs)), sites.log
+
+    local = logged(forward)
+    for (want, _), ((got, site_log), _) in zip(plain, local):
+        assert all(torch.equal(a, b) for a, b in zip(got, want))
+        assert site_log == [
+            tp_row_comm.SITE_MOE_FRONT,
+            tp_row_comm.SITE_MOE_FRONT,
+            tp_row_comm.SITE_MOE_INPUT,
+            tp_row_comm.SITE_RESIDUAL,
+        ]
+    assert all(
+        c.calls == {("reduce_scatter", "ca"): 3, ("all_gather", "ca"): 4}
+        for c in comms.values()
+    )
+
+
+@pytest.mark.parametrize(
+    "flag,world,eligible",
+    [("1", 8, True), ("0", 8, False), (None, 8, False), ("1", 4, False)],
+)
+def test_row_tail_local_front_flag_at_construction(
+    monkeypatch, stub_block_parts, flag, world, eligible
+):
+    """Default off; on only for a row-shardable (TP8 latent) block."""
+    monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "0")
+    if flag is None:
+        monkeypatch.delenv("ATOM_K3_ROW_TAIL_LOCAL_FRONT", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_K3_ROW_TAIL_LOCAL_FRONT", flag)
+    config = _block(_weights(), 0, []).config
+    monkeypatch.setattr(kimi, "get_tensor_model_parallel_world_size", lambda: world)
+    block = kimi.KimiSparseMoeBlock(config, prefix="scope", alt_stream=object())
+    assert block.row_shardable is (world == 8)
+    assert block.row_tail_local_front is eligible
+
+
 @pytest.mark.parametrize(
     "threshold,capturing,tbo_step",
     [("4096", False, False), ("4", True, False), ("4", False, True)],

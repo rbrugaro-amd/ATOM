@@ -409,20 +409,24 @@ def test_fly_backend_levels_and_sites(
         out = comm.reduce_scatter(parts[rank], chunk)
         moe_in = comm.all_gather(out, trc.SITE_MOE_INPUT)
         resid = comm.all_gather(out, trc.SITE_RESIDUAL)
-        return out, moe_in, resid, group.log
+        front = comm.all_gather(out, trc.SITE_MOE_FRONT)
+        return out, moe_in, resid, front, group.log
 
     results = _run(world, on_rank)
     want_level = getattr(fake, level.upper())
-    for rank, (out, moe_in, resid, log) in enumerate(results):
+    for rank, (out, moe_in, resid, front, log) in enumerate(results):
         assert torch.equal(out, _reference_rs(parts, chunk, rank))
         assert out.shape == (chunk, 7 * 16)
         assert torch.equal(moe_in, resid) and moe_in.shape[0] == chunk * W
+        assert torch.equal(front, resid)
         assert log == []  # nothing reached the group's own collectives
         eng = fake.engines[rank]
         assert eng.level == want_level
         assert eng.log == [
             ("rs", want_level, (chunk * W, 7 * 16)),
             ("ag", want_level if moe_ag_level is None else moe_ag_level),
+            ("ag", fake.RAW),
+            # The MoE front (ATOM_K3_ROW_TAIL_LOCAL_FRONT) is never quantized.
             ("ag", fake.RAW),
         ]
 

@@ -8,6 +8,7 @@ weights live under ``language_model.*`` in the checkpoint, so this module keeps
 the same object hierarchy and skips the vision tower/projector tensors.
 """
 
+import logging
 from typing import ClassVar
 
 import torch
@@ -22,7 +23,7 @@ from einops import rearrange
 from torch import nn
 
 from atom.config import Config, QuantizationConfig, get_current_atom_config
-from atom.distributed.tp_row_comm import SITE_MOE_INPUT
+from atom.distributed.tp_row_comm import SITE_MOE_FRONT, SITE_MOE_INPUT
 from atom.distributed.tp_rows import TpRowShard
 from atom.model_ops.attention_mla import MLAModules, qrep_tp_override
 from atom.model_ops.attention_residual import AttnRes
@@ -91,6 +92,38 @@ from atom.utils.tbo.ubatching import tbo_active
 # unmeasured and stay replicated.
 _MOE_ROW_SHARD_MIN_TOKENS = 4096
 _MOE_ROW_SHARD_TP_SIZE = 8
+_local_front_logged = False
+
+logger = logging.getLogger("atom")
+
+
+def row_local_front(
+    gate: nn.Module, down_proj: nn.Module, hidden_rows: torch.Tensor, rows
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`(router_logits, routed_input)` of every row of a row-sharded step,
+    with the router gate and the latent down-projection run on this rank's
+    rows only.
+
+    Both are replicated GEMMs, so running them on all rows on every rank
+    repeats the same work TP times. Here each rank projects its own rows and
+    all-gathers the logits and the latent (`SITE_MOE_FRONT`, never
+    quantized). Two gathers rather than one of `[latent | logits]`: their
+    outputs are already the contiguous tensors the fused MoE takes, and on
+    MI355X TP8 that beats one gather plus the two split copies. Every row
+    sees the same weights and the same input, so only the GEMM kernel the
+    smaller row count selects can change the result."""
+    global _local_front_logged
+    if not _local_front_logged:
+        _local_front_logged = True
+        logger.info(
+            "Kimi-K3 row tail: router gate + latent down-projection on local "
+            "rows (%d rows per rank of %d), then all-gathered",
+            hidden_rows.shape[0],
+            rows.num_tokens,
+        )
+    router_logits = rows.gather(gate(hidden_rows), SITE_MOE_FRONT)
+    routed_input = rows.gather(down_proj(hidden_rows), SITE_MOE_FRONT)
+    return router_logits, routed_input
 
 
 def _text_config(config):
@@ -484,6 +517,11 @@ class KimiSparseMoeBlock(nn.Module):
             and envs.ATOM_K3_ROW_TAIL_SHARED_OVERLAP
             and self.experts.allows_concurrent_shared_stream
         )
+        # Row tail: router gate + latent down-projection on this rank's rows,
+        # then all-gathered (`row_local_front`).
+        self.row_tail_local_front = (
+            self.row_shardable and envs.ATOM_K3_ROW_TAIL_LOCAL_FRONT
+        )
         if self._use_dual_stream:
             # Register self so `maybe_dual_stream_split_forward` can look this module up
             # by prefix from static_forward_context (the op is Dynamo-opaque).
@@ -626,6 +664,7 @@ class KimiSparseMoeBlock(nn.Module):
         hidden_states: torch.Tensor,
         rows,
         prefix_rows: torch.Tensor,
+        front: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Scatter routed/shared partials, normalize and project local rows,
         fold prefix/routed/shared in FP32, then cast once and gather.
@@ -636,7 +675,12 @@ class KimiSparseMoeBlock(nn.Module):
         reduce-scatter is then issued before the routed one on every rank,
         and the main stream waits for it before its own, so collectives on
         the TP communicator never run concurrently. Same kernels, same
-        inputs: the result is unchanged."""
+        inputs: the result is unchanged.
+
+        `front`: `(router_logits, routed_input)` of every row, already
+        gathered (`row_local_front`); `hidden_states` then feeds only the
+        shared experts. The caller gathers it before this method, so before
+        the alt stream forks."""
         overlap = getattr(self, "_row_tail_shared_overlap", False)
         if overlap:
             current = torch.cuda.current_stream()
@@ -644,8 +688,11 @@ class KimiSparseMoeBlock(nn.Module):
             alt.wait_stream(current)
             with torch.cuda.stream(alt):
                 shared_output = rows.scatter(self.shared_experts(hidden_states))
-        router_logits = self.gate(hidden_states)
-        routed_input = self.routed_expert_down_proj(hidden_states)
+        if front is None:
+            router_logits = self.gate(hidden_states)
+            routed_input = self.routed_expert_down_proj(hidden_states)
+        else:
+            router_logits, routed_input = front
         routed_output = self.experts(routed_input, router_logits)
         if overlap:
             # hidden_states (read on alt) is freed on `current`, after this.
@@ -2206,8 +2253,13 @@ class KimiDecoderLayer(nn.Module):
             None if window is None else rows.shard(window),
             rows.scatter(attn_partial),
         )
+        front = (
+            row_local_front(moe.gate, moe.routed_expert_down_proj, hidden_rows, rows)
+            if moe.row_tail_local_front
+            else None
+        )
         residual = moe.row_sharded_moe(
-            rows.gather(hidden_rows, SITE_MOE_INPUT), rows, prefix_rows
+            rows.gather(hidden_rows, SITE_MOE_INPUT), rows, prefix_rows, front
         )
         return residual, torch.zeros_like(residual), torch.zeros_like(residual)
 

@@ -49,9 +49,12 @@ logger = logging.getLogger("atom")
 BACKENDS = ("nccl", "ca", "qr", "fly")
 FLY_LEVELS = ("fp", "int8", "int6", "int4")
 # Gather sites: the normalized MoE input feeds the router and the experts;
-# the residual is the layer's output stream and is never quantized.
+# the residual is the layer's output stream and is never quantized; the MoE
+# front (latent MoE input and router logits computed on the owning rank,
+# `ATOM_K3_ROW_TAIL_LOCAL_FRONT`) is never quantized either.
 SITE_MOE_INPUT = "moe_input"
 SITE_RESIDUAL = "residual"
+SITE_MOE_FRONT = "moe_front"
 
 
 def pad_rows(x: torch.Tensor, missing: int) -> torch.Tensor:

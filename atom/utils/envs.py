@@ -1346,6 +1346,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_K3_ROW_TAIL_SHARED_OVERLAP": lambda: _flag_env(
         "ATOM_K3_ROW_TAIL_SHARED_OVERLAP", "0"
     ),
+    # Kimi-K3 row tail: compute the router gate and the latent down-projection
+    # on this rank's rows and all-gather their outputs instead of running
+    # both replicated GEMMs on every row on every rank.
+    "ATOM_K3_ROW_TAIL_LOCAL_FRONT": lambda: _flag_env(
+        "ATOM_K3_ROW_TAIL_LOCAL_FRONT", "0"
+    ),
     # Fuse into a per-rank replica on a layer EPLB does not place; on a layer
     # EPLB places it is fused as routed. Ignored on MegaMoE's MoRI dispatch
     # (MoRI v2 DP + EP, stage 1 not fused) without EPLB, where the shared MLP
