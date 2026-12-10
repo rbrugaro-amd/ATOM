@@ -3003,7 +3003,10 @@ class MooncakeConnector(KVConnectorBase):
                                 )
                             self._dispatch_ready_chunked_requests()
                         else:
-                            request_data["_received"] = time.monotonic()
+                            if envs.ATOM_STEP_PROFILE:
+                                # `[PD-SEND-PROF]` queue wait; off, the
+                                # request is handed over unchanged.
+                                request_data["_received"] = time.monotonic()
                             self._send_executor.submit(
                                 self._execute_transfer, request_data
                             )
