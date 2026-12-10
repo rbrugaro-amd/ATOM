@@ -1553,6 +1553,17 @@ class TestPagedCopyCheckpoint:
             self.requested.append((req_id, h))
             return True
 
+        # The OFFLOAD_STATE_SUPERSEDE lineage hooks `BlockManager` calls on
+        # every restore, filing and deallocate; supersede is off here.
+        def note_resumed(self, req_id, h):
+            pass
+
+        def note_filed(self, req_id, h, *, grid=False):
+            pass
+
+        def forget_request(self, req_id):
+            pass
+
     def _with_tier(self, bm, *hashes):
         index = self._TierIndex(*hashes)
         bm.state_offload = index
@@ -4962,6 +4973,17 @@ class TestPagedAllocateAimsTheStateLegAtTheJointBoundary:
             self.pending_loads[req_id] = h
             self.requested.append((req_id, h))
             return True
+
+        # The OFFLOAD_STATE_SUPERSEDE lineage hooks `BlockManager` calls on
+        # every restore, filing and deallocate; supersede is off here.
+        def note_resumed(self, req_id, h):
+            pass
+
+        def note_filed(self, req_id, h, *, grid=False):
+            pass
+
+        def forget_request(self, req_id):
+            pass
 
     def _bm(self, *tier_hashes):
         bm = make_block_manager(paged_copy_config(), state_runtime=PAGED_COPY_RUNTIME)
