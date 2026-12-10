@@ -7,7 +7,13 @@
 import torch
 from aiter.dist.parallel_state import get_tp_group
 
-from atom.distributed.tp_row_comm import SITE_RESIDUAL, pad_rows, row_tail_comm
+from atom.distributed.tp_row_comm import (
+    SITE_RESIDUAL,
+    as_words,
+    from_words,
+    pad_rows,
+    row_tail_comm,
+)
 
 # Kept under its old name for the callers that import it from here.
 _pad_rows = pad_rows
@@ -63,6 +69,24 @@ class TpRowShard:
         else:
             out = self.group.all_gather(x.contiguous(), use_custom=False, dim=0)
         return out[: self.num_tokens] if self.pad else out
+
+    def gather_parts(self, parts: list[torch.Tensor]) -> list[torch.Tensor]:
+        """This rank's `[chunk, ...]` rows of several tensors (fp8 data and
+        its scales, a routed wire) -> each one's `[T, ...]` rows, bytes
+        unchanged: never quantized, on any backend."""
+        if self.comm is not None:
+            outs = self.comm.all_gather_parts(parts)
+        else:
+            outs = [
+                from_words(
+                    self.group.all_gather(
+                        as_words(p.contiguous()), use_custom=False, dim=0
+                    ),
+                    p,
+                )
+                for p in parts
+            ]
+        return [o[: self.num_tokens] for o in outs] if self.pad else outs
 
     def scatter(self, x: torch.Tensor) -> torch.Tensor:
         """Per-rank partial sums over all `[T, ...]` rows -> summed local rows."""
