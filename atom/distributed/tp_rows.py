@@ -41,6 +41,20 @@ class TpRowShard:
         rows = x[self.start : self.start + self.chunk]
         return pad_rows(rows, self.chunk - rows.shape[0])
 
+    @property
+    def real_rows(self) -> int:
+        """How many of this rank's `chunk` rows are real tokens, not padding."""
+        return max(0, min(self.chunk, self.num_tokens - self.start))
+
+    def place(self, x: torch.Tensor) -> torch.Tensor:
+        """This rank's `[chunk, ...]` rows -> a `[T, ...]` tensor holding them
+        at their own rows, without a collective: the other ranks' rows are
+        left unwritten, so only this rank's rows may be read back."""
+        out = x.new_empty((self.num_tokens,) + tuple(x.shape[1:]))
+        real = self.real_rows
+        out[self.start : self.start + real].copy_(x[:real])
+        return out
+
     def gather(self, x: torch.Tensor, site: str = SITE_RESIDUAL) -> torch.Tensor:
         """This rank's rows -> all `[T, ...]` rows. `site` names what is
         gathered, for a backend that may quantize some gathers."""

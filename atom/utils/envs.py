@@ -1346,6 +1346,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_K3_ROW_TAIL_SHARED_OVERLAP": lambda: _flag_env(
         "ATOM_K3_ROW_TAIL_SHARED_OVERLAP", "0"
     ),
+    # Kimi-K3 row tail: keep the residual on each rank's own rows between two
+    # row-tail layers, run the next layer's attention-input AttnRes mix on
+    # those rows only, and all-gather its (normed, possibly fp8) output in
+    # place of the residual. Same bits; see KimiDecoderLayer.hands_off_rows.
+    "ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES": lambda: _flag_env(
+        "ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES", "0"
+    ),
     # Fuse into a per-rank replica on a layer EPLB does not place; on a layer
     # EPLB places it is fused as routed. Ignored on MegaMoE's MoRI dispatch
     # (MoRI v2 DP + EP, stage 1 not fused) without EPLB, where the shared MLP
