@@ -223,6 +223,60 @@ class AttnRes(nn.Module):
             _, prefix_sum = self.maybe_close_block(prefix_sum, block_residual)
         return mixed, prefix_sum
 
+    @property
+    def mixes_rows(self) -> bool:
+        """Whether every forward() of this site mixes block candidates and
+        none closes a block: the case `mix_rows` covers. Static per site."""
+        closes = self.block_size is not None and self.layer_idx % self.block_size == 0
+        return (
+            self.enabled
+            and self.num_blocks is not None
+            and self.num_blocks > 0
+            and not closes
+        )
+
+    def mix_rows(
+        self,
+        prefix_sum: torch.Tensor,
+        block_residual: torch.Tensor,
+        add_hidden: torch.Tensor | None = None,
+        add_hidden2: torch.Tensor | None = None,
+        *,
+        config_tokens: int,
+        prefix_buffer: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor | None]:
+        """forward() on some rows of a step of ``config_tokens`` tokens.
+
+        For a caller already inside an opaque op that runs this site on its
+        own rows only (a TP rank's share of a row-sharded step): the kernel is
+        launched directly, with the whole step's launch config, so every row
+        is bit-identical to the whole-step forward(). Only for a site whose
+        forward() always mixes (`mixes_rows`). ``prefix_buffer``, given
+        ``add_hidden``, receives the folded prefix in place of a new tensor.
+        """
+        if not self.mixes_rows:
+            raise ValueError("mix_rows needs a mixing, non-closing AttnRes site")
+        score_weight = self.score_weight
+        if score_weight is None:  # loader hook did not run (plugin hosts)
+            self.process_weights_after_loading()
+            score_weight = self.score_weight
+        from atom.model_ops.kimi_k3 import apply_attn_res_rows
+
+        return apply_attn_res_rows(
+            prefix_sum,
+            block_residual,
+            score_weight,
+            self.eps,
+            add_hidden,
+            None if self.out_norm is None else self.out_norm.weight,
+            self.out_eps,
+            add_hidden2,
+            self.out_quant_dtype,
+            self.num_blocks,
+            config_tokens=config_tokens,
+            prefix_buffer=prefix_buffer,
+        )
+
     def window(self, block_residual: torch.Tensor | None) -> torch.Tensor | None:
         """Materialize the candidate view for auxiliary extraction.
 

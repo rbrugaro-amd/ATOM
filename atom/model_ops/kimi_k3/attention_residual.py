@@ -246,6 +246,9 @@ def _apply_attn_res_impl(
     quant_dtype: torch.dtype | None = None,  # folded: y = per-token quant(y)
     num_blocks: int | None = None,
     close_block: bool = False,
+    *,
+    config_tokens: int | None = None,
+    prefix_buffer: torch.Tensor | None = None,
 ) -> (
     tuple[torch.Tensor, torch.Tensor | None]
     | tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]
@@ -275,6 +278,14 @@ def _apply_attn_res_impl(
     well, returning ``(y_quantized, y_scale, prefix_out)`` instead of
     ``(y, prefix_out)``. It requires ``out_norm_weight``: quantizing an unnormed
     mix would hand the consumer an activation on the wrong scale entirely.
+
+    ``config_tokens`` picks the launch config as if the step had that many
+    tokens (default: this call's own). A caller that runs one step's site on a
+    subset of its rows passes the step's count, so each row gets the same
+    reduction layout, hence the same bits, as in the whole-step launch.
+    ``prefix_buffer`` is a caller-owned ``[T, H]`` buffer (unit stride in H) the
+    folded prefix is written to instead of a new tensor; it needs
+    ``add_hidden`` and no ``close_block``.
     """
     T, B, H = block_residual.shape
     if num_blocks is not None:
@@ -314,12 +325,23 @@ def _apply_attn_res_impl(
     hs = add_hidden.contiguous() if do_add else ps
     hs2 = add_hidden2.contiguous() if do_add2 else ps
     write_pref = do_add and not close_block
-    pref = torch.empty_like(ps) if write_pref else ps
+    if prefix_buffer is not None:
+        if not write_pref:
+            raise ValueError("prefix_buffer needs add_hidden and no close_block")
+        if (
+            prefix_buffer.shape != ps.shape
+            or prefix_buffer.dtype != ps.dtype
+            or prefix_buffer.stride(-1) != 1
+        ):
+            raise ValueError("prefix_buffer must be a [T, H] prefix-dtype buffer")
+        pref = prefix_buffer
+    else:
+        pref = torch.empty_like(ps) if write_pref else ps
 
     nw, ns, bl = (
         _ATTN_RES_BF16_CONFIG
         if ps.dtype == torch.bfloat16 and quant_dtype is None
-        else _pick_attn_res_config(T)
+        else _pick_attn_res_config(T if config_tokens is None else config_tokens)
     )
     _attn_res_fused_kernel[(T,)](
         block_residual,
@@ -716,3 +738,46 @@ def apply_attn_res(
         add_hidden2,
         num_blocks,
     )
+
+
+def apply_attn_res_rows(
+    prefix_sum: torch.Tensor,
+    block_residual: torch.Tensor,
+    score_weight: torch.Tensor,
+    eps: float,
+    add_hidden: torch.Tensor | None,
+    out_norm_weight: torch.Tensor | None,
+    out_eps: float,
+    add_hidden2: torch.Tensor | None,
+    quant_dtype: torch.dtype | None,
+    num_blocks: int | None,
+    *,
+    config_tokens: int,
+    prefix_buffer: torch.Tensor | None = None,
+) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor | None]:
+    """`apply_attn_res` (non-closing) on some rows of a step of
+    ``config_tokens`` tokens, launched directly rather than through a custom op.
+
+    For a caller that is already inside an opaque op and runs one step's site
+    on a subset of its rows (a TP rank's own rows): ``config_tokens`` keeps the
+    whole step's launch config, so each row comes out bit for bit as in the
+    whole-step launch. ``prefix_buffer`` receives the folded prefix (see
+    `_apply_attn_res_impl`). Returns what `apply_attn_res` returns."""
+    out = _apply_attn_res_impl(
+        prefix_sum,
+        block_residual,
+        score_weight,
+        eps,
+        add_hidden,
+        out_norm_weight,
+        out_eps,
+        add_hidden2,
+        quant_dtype,
+        num_blocks,
+        config_tokens=config_tokens,
+        prefix_buffer=prefix_buffer,
+    )
+    if quant_dtype is not None:
+        y, y_scale, prefix_out = out
+        return (y, y_scale), prefix_out
+    return out
