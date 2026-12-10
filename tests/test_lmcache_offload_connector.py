@@ -7853,6 +7853,8 @@ def _touch_worker(tier):
     c._state_tier = tier
     c._touch_verdicts = {}
     c._warned_touch_failure = False
+    c._release_verdicts = {}
+    c._warned_release_failure = False
     return c
 
 
