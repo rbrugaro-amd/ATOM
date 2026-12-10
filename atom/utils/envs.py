@@ -1763,6 +1763,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Experimental: run the staging pack and copy legs on one stream.
     "OFFLOAD_SINGLE_STREAM": lambda: _flag_env("OFFLOAD_SINGLE_STREAM"),
+    # Kimi-K3 CPU state tier: a request's new image releases the image it
+    # resumed from (1), plus its own earlier non-grid images (2). 0 = off.
+    "OFFLOAD_STATE_SUPERSEDE": lambda: max(
+        0, _int_env_or_default("OFFLOAD_STATE_SUPERSEDE", 0)
+    ),
     # Priority of the offload staging side streams (pack and host copy, for
     # saves and loads): "default" creates them as before, "high" at the
     # device's greatest stream priority, so a transfer is not queued behind
