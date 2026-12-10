@@ -6131,6 +6131,8 @@ def _k3_scheduler() -> KimiK3OffloadScheduler:
     s._touch_generation = 0
     s._state_touch_verdicts = {}
     s._state_touches_unrefreshed = 0
+    s._state_releases_freed = 0
+    s._state_releases_missed = 0
     s._save_inflight_since = {}
     s._save_stalled = False
     s._warned_save_stalled = False
@@ -7984,6 +7986,8 @@ class TestConnectorTouches:
         assert s.get_statistics() == {
             "load_requests": 3,
             "state_touches_unrefreshed": 1,
+            "state_releases_freed": 0,
+            "state_releases_missed": 0,
         }
 
 
