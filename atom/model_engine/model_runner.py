@@ -95,6 +95,7 @@ from atom.model_engine.sequence import (
 )
 from atom.model_engine.state_offload import state_tier_capability
 from atom.model_engine.state_runtime import StateRuntime
+from atom.model_engine.step_profile import RunnerStepProfile
 from atom.model_engine.token_constraints import (
     TokenConstraints,
     apply_required_channel,
@@ -4578,8 +4579,13 @@ class ModelRunner:
         # buffers. Excluding them here leaves no event between a dummy and the
         # following real forward, allowing that real forward's CPU writes to
         # race the dummy's still-pending H2D copies.
+        prof = self._step_profile()
+        if prof is not None:
+            prof.begin(batch)
         self._advance_forward_vars()
         self._gate_staging_reuse()
+        if prof is not None:
+            prof.mark("gate")
         (
             input_ids,
             temperatures,
@@ -4592,7 +4598,11 @@ class ModelRunner:
         prepare_token_constraints(
             self, batch, get_forward_context().spec_decode_metadata
         )
+        if prof is not None:
+            prof.mark("prep")
         hidden_states = self.run_model(input_ids, batch)
+        if prof is not None:
+            prof.mark("run")
         # The status this step deferred (`prepare_model`), after the launch.
         if self.spec_status_deferred:
             self.tokenID_processor.take_deferred_spec_status()
@@ -4627,6 +4637,8 @@ class ModelRunner:
             )
         # Every KV write of this forward is enqueued; sampling is not needed.
         self._kv_after_forward()
+        if prof is not None:
+            prof.mark("draft")
         if pp_non_last or self._is_pure_middle_chunk(batch):
             # This return skips `postprocess`, hence propose() and the DP
             # collectives it carries. Run it for those and drop the ids.
@@ -4648,6 +4660,8 @@ class ModelRunner:
             # Mark this slot's GPU work (attention consumed its metadata) done.
             self._record_forward_vars_event()
             self._record_kv_cache_ready(batch)
+            if prof is not None:
+                prof.end()
             if not pp_non_last and batch.flush_prev:
                 # This step samples nothing and a held request's output is
                 # owed (`ScheduledBatch.flush_prev`): hand back the previous
@@ -4675,10 +4689,14 @@ class ModelRunner:
             hidden_states,
             needs_independent_noise=needs_independent_noise,
         )
+        if prof is not None:
+            prof.mark("post")
 
         reset_forward_context()
         self._record_forward_vars_event()
         self._record_kv_cache_ready(batch)
+        if prof is not None:
+            prof.end()
         return fwd_output
 
     def _take_prev_output(self) -> ScheduledBatchOutput | None:
@@ -4719,6 +4737,16 @@ class ModelRunner:
             draft_token_ids=None,
             is_deferred_out=self.tokenID_processor.is_deferred_out,
         )
+
+    def _step_profile(self) -> RunnerStepProfile | None:
+        """TP rank 0's `ATOM_STEP_PROFILE` forward timer, None when off."""
+        prof = getattr(self, "_step_prof", False)
+        if prof is False:
+            prof = None
+            if envs.ATOM_STEP_PROFILE and getattr(self, "rank", 0) == 0:
+                prof = RunnerStepProfile()
+            self._step_prof = prof
+        return prof
 
     @staticmethod
     def _is_pure_middle_chunk(batch) -> bool:
