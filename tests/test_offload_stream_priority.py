@@ -2,6 +2,7 @@
 """ATOM_OFFLOAD_STREAM_PRIORITY: the offload staging side streams' priority."""
 
 from contextlib import nullcontext
+from typing import ClassVar
 
 import pytest
 import torch
@@ -34,11 +35,11 @@ def test_env_parsing(monkeypatch, raw, expected):
 def test_env_rejects_unknown_values(monkeypatch, raw):
     monkeypatch.setenv(_ENV, raw)
     with pytest.raises(ValueError, match=_ENV):
-        envs.ATOM_OFFLOAD_STREAM_PRIORITY
+        _ = envs.ATOM_OFFLOAD_STREAM_PRIORITY
 
 
 class _FakeStream:
-    created: list[dict] = []
+    created: ClassVar[list[dict]] = []
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
@@ -68,9 +69,7 @@ def test_default_creates_streams_exactly_as_before(monkeypatch, fake_streams):
     assert state.pack_stream is not state.copy_stream
 
 
-def test_high_creates_both_side_streams_at_greatest_priority(
-    monkeypatch, fake_streams
-):
+def test_high_creates_both_side_streams_at_greatest_priority(monkeypatch, fake_streams):
     monkeypatch.setenv(_ENV, "high")
     assert staging.offload_stream_priority() == -4
     state = staging._ThreadTransferState(torch.device("cuda", 0), True)
