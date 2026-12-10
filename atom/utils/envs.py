@@ -1766,6 +1766,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Per-transfer offload profiling logs.
     "OFFLOAD_PROFILE": lambda: _flag_env("OFFLOAD_PROFILE"),
+    # Per-step host phase times of the engine loop ([STEP-PROF]) and per-forward
+    # host stage / GPU times of TP rank 0's runner ([FWD-PROF]); off by default.
+    "ATOM_STEP_PROFILE": lambda: _flag_env("ATOM_STEP_PROFILE"),
     # lmcache_mp sends tier lookups for the head of the waiting queue ahead of
     # admission; this is how many waiting requests per scheduling pass.
     "OFFLOAD_ASYNC_LOOKUP_DEPTH": lambda: _nonnegative_int_env(

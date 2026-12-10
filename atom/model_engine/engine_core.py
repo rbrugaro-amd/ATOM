@@ -39,6 +39,7 @@ from atom.model_engine.sequence import (
     new_block_table,
 )
 from atom.model_engine.state_runtime import StateRuntime
+from atom.model_engine.step_profile import EngineStepProfile
 from atom.observability import tracing
 from atom.structured_output import is_structured
 from atom.utils import (
@@ -318,6 +319,8 @@ class EngineCore:
 
         self.kv_transfer_enabled = bool(config.kv_transfer_config)
         self._next_idle_kv_drain = 0.0
+        # `ATOM_STEP_PROFILE`: per-step host phase times (None when off).
+        self._step_prof = EngineStepProfile() if envs.ATOM_STEP_PROFILE else None
         if self.kv_transfer_enabled:
             self.step_hooks = kv_transfer_step_hooks(self, config)
             # Physical: one output per launched worker, else this waits forever.
@@ -727,9 +730,14 @@ class EngineCore:
         # waiting. Arrivals during this step remain latched until the next step.
         if self.kv_transfer_enabled:
             self._wake_event.clear()
+        prof = getattr(self, "_step_prof", None)
+        if prof is not None:
+            prof.begin()
         for hook in self.step_hooks:
             hook.before_schedule()
         result = self.scheduler.schedule()
+        if prof is not None:
+            prof.mark("sched")
 
         # Surface admit-rejected seqs (those `_unschedulable_reason` flags in
         # the scheduler) through the same finished-seq path as normal seqs.
@@ -757,6 +765,8 @@ class EngineCore:
             self.runner_mgr.call_func(
                 "process_kvconnector_output", scheduled_batch.connector_meta_output
             )
+        if prof is not None:
+            prof.mark("meta")
 
         # Run the model forward pass if there are actual sequences
         has_seqs = len(scheduled_batch.req_ids) > 0
@@ -781,9 +791,13 @@ class EngineCore:
                     scheduled_batch.total_tokens_num_prefill,
                     decoded=scheduled_batch.total_seqs_num_decode > 0,
                 )
+            if prof is not None:
+                prof.mark("fwd")
 
         # Aggregate KV transfer status from all workers (only when PD disaggregation is active)
         kv_progress = self._poll_kv_transfer_progress()
+        if prof is not None:
+            prof.mark("poll")
 
         if not has_seqs:
             logger.debug("%s: Empty scheduled batch, skipping postprocess", self.label)
@@ -792,6 +806,9 @@ class EngineCore:
             return False
 
         self._postprocess(seqs.values(), fwd_out, scheduled_batch)
+        if prof is not None:
+            prof.mark("post")
+            prof.end(scheduled_batch)
         return True
 
     def _wait_for_kv_progress(self) -> None:
@@ -829,6 +846,9 @@ class EngineCore:
             pass
 
         if finished_seqs:
+            prof = getattr(self, "_step_prof", None)
+            if prof is not None:
+                prof.finished = len(finished_seqs)
             self._release_request_resources(finished_seqs)
             self.output_queue.put_nowait(finished_seqs)
         # The sender ships them now, not a switch interval later (`yield_gil`).

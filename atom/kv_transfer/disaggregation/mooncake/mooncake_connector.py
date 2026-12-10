@@ -1341,6 +1341,8 @@ class _SendTransfer(threading.local):
     transfer sees, on every thread."""
 
     posted = True
+    # `ATOM_STEP_PROFILE`: this thread's transfer phase marks.
+    prof: dict | None = None
 
 
 class MooncakeConnector(KVConnectorBase):
@@ -3001,6 +3003,7 @@ class MooncakeConnector(KVConnectorBase):
                                 )
                             self._dispatch_ready_chunked_requests()
                         else:
+                            request_data["_received"] = time.monotonic()
                             self._send_executor.submit(
                                 self._execute_transfer, request_data
                             )
@@ -3090,6 +3093,27 @@ class MooncakeConnector(KVConnectorBase):
 
     def _execute_transfer(self, request_data: dict) -> None:
         """Compute offsets and perform RDMA write for a single request."""
+        if not (envs.ATOM_STEP_PROFILE and self.tp_rank == 0):
+            return self._execute_transfer_inner(request_data)
+        start = time.monotonic()
+        marks = self._send_transfer.prof = {}
+        try:
+            return self._execute_transfer_inner(request_data)
+        finally:
+            self._send_transfer.prof = None
+            end = time.monotonic()
+            logger.info(
+                "[PD-SEND-PROF] t=%.3f req=%s queued_ms=%.1f wait_data_ms=%.1f "
+                "rdma_ms=%.1f total_ms=%.1f",
+                time.time(),
+                request_data.get("request_id"),
+                (start - request_data.get("_received", start)) * 1000,
+                (marks.get("data", start) - start) * 1000,
+                (marks.get("rdma", end) - marks.get("data", start)) * 1000,
+                (end - start) * 1000,
+            )
+
+    def _execute_transfer_inner(self, request_data: dict) -> None:
         self._send_transfer.posted = False
         try:
             req_id = request_data["request_id"]
@@ -3158,6 +3182,8 @@ class MooncakeConnector(KVConnectorBase):
                     "slot_index": final_src_slot,
                 }
 
+            if self._send_transfer.prof is not None:
+                self._send_transfer.prof["data"] = time.monotonic()
             src_block_ids = prefill_data["block_ids"]
             kv_cache_ready_event = self._get_kv_cache_ready_event(transfer_id)
             src_block_skip_factor = max(
@@ -3259,6 +3285,8 @@ class MooncakeConnector(KVConnectorBase):
                     engine=engine,
                 )
 
+            if self._send_transfer.prof is not None:
+                self._send_transfer.prof["rdma"] = time.monotonic()
             if not transfer_ok:
                 logger.error(
                     "[PRODUCER] transfer failed for req %s (transfer_id=%s); "
