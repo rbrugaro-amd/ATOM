@@ -1336,6 +1336,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_K3_ROW_TAIL_FLY_AG_QUANT": lambda: _flag_env(
         "ATOM_K3_ROW_TAIL_FLY_AG_QUANT", "0"
     ),
+    # "fly" row tail: exact (unquantized) all-gathers take the custom
+    # all-reduce communicator's IPC gather where it accepts them (faster than
+    # FlyDSL's RAW gather at TP8). Off by default.
+    "ATOM_K3_ROW_TAIL_FLY_AG_CA": lambda: _flag_env("ATOM_K3_ROW_TAIL_FLY_AG_CA", "0"),
     # "fly" row tail: largest full tensor (RS input / AG output) it takes, in
     # bytes; larger calls fall back. 8192 x 7168 bf16 is 117 MB.
     "ATOM_K3_ROW_TAIL_MAX_BYTES": lambda: _nonnegative_int_env(

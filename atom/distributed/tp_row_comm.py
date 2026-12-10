@@ -21,7 +21,8 @@ picked by `ATOM_K3_ROW_TAIL_COMM`:
 * ``fly`` -- FlyDSL Lamport reduce-scatter / all-gather (`QuickRsAg`,
   ROCm/aiter#9522 on #8509): reduce-scatter at `ATOM_K3_ROW_TAIL_FLY_LEVEL`
   (``fp`` exact, ``int8`` / ``int6`` / ``int4`` lossy), gathers exact (RAW)
-  unless `ATOM_K3_ROW_TAIL_FLY_AG_QUANT` quantizes the MoE-input gather. This
+  unless `ATOM_K3_ROW_TAIL_FLY_AG_QUANT` quantizes the MoE-input gather
+  (`ATOM_K3_ROW_TAIL_FLY_AG_CA` sends the exact gathers to ``ca``). This
   instance is private to the row tail: `AITER_FLY_RS_AG` (which would reroute
   every TP reduce-scatter / all-gather of the process) stays unset.
 
@@ -123,6 +124,7 @@ class RowComm:
         *,
         fly_level: str = "fp",
         fly_ag_quant: bool = False,
+        fly_ag_ca: bool = False,
         max_bytes: int = 256 << 20,
         vote: Callable[[Any, bool], bool] = _cpu_vote,
     ) -> None:
@@ -135,6 +137,8 @@ class RowComm:
         self.world_size = group.world_size
         self.fly_level = fly_level
         self.fly_ag_quant = fly_ag_quant and fly_level != "fp"
+        # fly: exact (RAW) gathers take ca where it accepts them.
+        self.fly_ag_ca = fly_ag_ca
         self.max_bytes = int(max_bytes)
         self._vote = vote
         self.built = backend == "nccl"
@@ -308,6 +312,17 @@ class RowComm:
                 and site == SITE_MOE_INPUT
                 and x.dtype == torch.bfloat16
             )
+            # A byte copy either way; ca's IPC gather is the faster one at TP8
+            # on MI355X (281 against 324 us for [1024, 7168] bf16).
+            if (
+                not quant
+                and self.fly_ag_ca
+                and self.ca is not None
+                and self.ca.should_custom_ag(x)
+            ):
+                out = self.group.all_gather(x, use_custom=True, dim=0)
+                self._took("all_gather", "ca", x)
+                return out
             out = self.fly.all_gather(_as_2d(x), level=None if quant else self._fly_raw)
             self._took("all_gather", "fly" if quant else "fly_raw", x)
             return out.view((-1,) + tuple(x.shape[1:]))
@@ -333,8 +348,9 @@ def row_tail_comm(group) -> RowComm | None:
         return None
     level = envs.ATOM_K3_ROW_TAIL_FLY_LEVEL
     ag_quant = envs.ATOM_K3_ROW_TAIL_FLY_AG_QUANT
+    ag_ca = envs.ATOM_K3_ROW_TAIL_FLY_AG_CA
     max_bytes = envs.ATOM_K3_ROW_TAIL_MAX_BYTES
-    key = (backend, level, ag_quant, max_bytes)
+    key = (backend, level, ag_quant, ag_ca, max_bytes)
     cache = getattr(group, "_atom_row_tail_comms", None)
     if cache is None:
         cache = {}
@@ -342,6 +358,11 @@ def row_tail_comm(group) -> RowComm | None:
     comm = cache.get(key)
     if comm is None:
         comm = cache[key] = RowComm(
-            group, backend, fly_level=level, fly_ag_quant=ag_quant, max_bytes=max_bytes
+            group,
+            backend,
+            fly_level=level,
+            fly_ag_quant=ag_quant,
+            fly_ag_ca=ag_ca,
+            max_bytes=max_bytes,
         )
     return comm
