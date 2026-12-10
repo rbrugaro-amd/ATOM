@@ -1670,6 +1670,26 @@ def test_landing_is_built_only_where_it_was_reserved(monkeypatch):
     assert mla_landing_table_segments(consumer) * 24 + (256 << 20) == (LANDING_RESERVE)
 
 
+def test_a_kimi_k3_dcp_decode_lands_nothing(monkeypatch):
+    # Kimi-K3 mono serves a DCP Mooncake decode (ATOM_K3_MONO_DCP_PD_DECODE)
+    # because its consumer queues no scatter beside the resident kernels: K3 is
+    # an MLA hybrid, not plain MLA, and publishes KDA slot regions.
+    monkeypatch.delenv("ATOM_PD_MLA_LANDING", raising=False)
+    consumer = {"kv_connector": "mooncake", "kv_role": "kv_consumer"}
+    k3 = _config(consumer, dcp=8, model_type="kimi_linear")
+    assert not mla_landing_configured(k3)
+    assert landing_spec(k3) is None
+    assert landing_reserve_bytes(k3) == 0
+    # and a consumer with slot regions builds no pool even when handed a spec
+    mc = _mooncake()
+    conn = object.__new__(mc.MooncakeConnector)
+    conn._block_region_roles = [MLA_KV_ROLE]
+    conn._has_slot_regions = True
+    conn._landing_spec = landing_spec(_config(consumer, dcp=8))
+    assert conn._landing_spec is not None
+    assert conn._build_landing() is None
+
+
 def test_the_scatter_table_goes_up_row_by_row_in_chunks(monkeypatch):
     # A [:, :n] slice of the [3, capacity] table is not contiguous, so
     # copy_ staged it through a pageable host buffer and waited for it.

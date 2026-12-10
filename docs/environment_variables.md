@@ -239,6 +239,7 @@ The two backend switches apply only to Qwen3.8-Flash-Next, in native ATOM and th
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | **ATOM_MONO_ENABLE** | bool | 1 (true) | Enable fused decode for supported GLM-5.2, Kimi-K3, MiniMax-M3, DeepSeek-V4.1, and Qwen3.8-Flash-Next deployments and step geometries, and the shared mono LM head (`atom/mono/lm_head`) on a drafted model's verify steps. Unsupported configurations and forwards keep the production path; `0` disables every Mono runner and the shared head (the verify then picks with ATOM's Triton head). Qwen3.8-Flash-Next (Quark MXFP4, TP1, MTP3) runs either GDN verify (ReplaySSM by default, or classic with `ATOM_ENABLE_REPLAYSSM=0`); see `recipes/Qwen3.8-Flash-Next-Mono-Program.md`. |
+| **ATOM_K3_MONO_DCP_PD_DECODE** | bool | 0 (false) | Kimi-K3 mono decode also serves a Mooncake P/D decode (`kv_consumer`) running decode context parallelism (`--decode-context-parallel-size` > 1), which it otherwise refuses with `Kimi-K3 mono decode off: KV connector mooncake`. Such a decode receives KV and KDA state as NIC writes into its own pools, as one without DCP does: K3 publishes per-request slot regions, so the consumer builds no DCP landing pool and queues no copy kernel beside the resident mono kernels. A producer, MoRIIO, an offload tier (`multi`) and the shared DSA indexer's own refusal are unchanged. |
 
 ### MiniMax-M3
 

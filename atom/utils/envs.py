@@ -785,6 +785,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Fused decode for measured model/deployment/step geometries. Unsupported
     # configurations and forwards keep the production path. 0 disables it.
     "ATOM_MONO_ENABLE": lambda: os.getenv("ATOM_MONO_ENABLE", "1") == "1",
+    # Kimi-K3 mono: also serve a Mooncake P/D decode (`kv_consumer`) that runs
+    # decode context parallelism. Its receives are NIC writes into the KV and
+    # state pools, as without DCP: K3 publishes slot regions, so the consumer
+    # builds no DCP landing pool and queues no scatter kernel. Off by default
+    # because no DCP decode behind a connector has been measured on mono yet.
+    "ATOM_K3_MONO_DCP_PD_DECODE": lambda: os.getenv("ATOM_K3_MONO_DCP_PD_DECODE", "0")
+    == "1",
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8

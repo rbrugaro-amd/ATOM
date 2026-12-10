@@ -225,10 +225,54 @@ def test_a_transport_that_may_copy_on_its_own_stream_is_refused(
 
 
 def test_a_mooncake_pd_decode_with_decode_context_parallelism_is_refused(servable):
-    # mono serves decode CP on its own, but never behind a connector
+    # mono serves decode CP on its own, but not behind a connector by default
     atom_config = _with_transport(dict(_MOONCAKE_DECODE))
     atom_config.decode_context_parallel_size = 8
     assert config_refusal(atom_config) == "KV connector mooncake"
+
+
+@pytest.mark.parametrize("dcp", [1, 8])
+def test_the_dcp_pd_switch_serves_a_mooncake_pd_decode(servable, monkeypatch, dcp):
+    # a K3 DCP consumer lands nothing of its own: its receives are NIC writes,
+    # as without DCP, so the switch admits it
+    monkeypatch.setattr(k3_config.envs, "ATOM_K3_MONO_DCP_PD_DECODE", True)
+    atom_config = _with_transport(dict(_MOONCAKE_DECODE))
+    atom_config.decode_context_parallel_size = dcp
+    assert config_refusal(atom_config) is None
+
+
+@pytest.mark.parametrize(
+    "kv_transfer_config",
+    [
+        {"kv_role": "kv_producer", "kv_connector": "mooncake"},
+        {"kv_role": "kv_consumer", "kv_connector": "moriio"},
+        {
+            "kv_role": "kv_consumer",
+            "kv_connector": "multi",
+            "connectors": [dict(_MOONCAKE_DECODE), {"kv_connector": "lmcache_offload"}],
+        },
+    ],
+    ids=["mooncake-producer", "moriio-consumer", "mooncake-plus-offload"],
+)
+def test_the_dcp_pd_switch_admits_no_other_transport(
+    servable, monkeypatch, kv_transfer_config
+):
+    monkeypatch.setattr(k3_config.envs, "ATOM_K3_MONO_DCP_PD_DECODE", True)
+    atom_config = _with_transport(kv_transfer_config)
+    atom_config.decode_context_parallel_size = 8
+    assert (
+        config_refusal(atom_config)
+        == f"KV connector {kv_transfer_config['kv_connector']}"
+    )
+
+
+def test_the_dcp_pd_switch_leaves_other_mono_models_refused(servable, monkeypatch):
+    # the shared refusal (the DSA indexer's, every other model's) is untouched
+    monkeypatch.setattr(k3_config.envs, "ATOM_K3_MONO_DCP_PD_DECODE", True)
+    atom_config = _with_transport(dict(_MOONCAKE_DECODE))
+    atom_config.decode_context_parallel_size = 8
+    checks = deployment.resident_grid_refusals(atom_config)
+    assert deployment.first_refusal(checks) == "KV connector mooncake"
 
 
 def test_other_mono_models_still_refuse_a_mooncake_pd_decode(servable):
