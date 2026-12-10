@@ -1428,9 +1428,14 @@ class KimiKDAAttention(nn.Module):
         initial_state: torch.Tensor | None,
         cu_seqlens: torch.Tensor | None,
         output_final_state: bool,
+        cu_cpu: torch.Tensor | None = None,
     ):
         from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
 
+        # A host copy of `cu_seqlens` lets the kernel plan without reading the
+        # device tensor back (ATOM_KDA_HOST_CU_SEQLENS); passed only when set,
+        # for an aiter without the argument.
+        extra = {} if cu_cpu is None else {"cu_seqlens_cpu": cu_cpu}
         return chunk_kimi_delta_attn(
             q=q,
             k=k,
@@ -1457,6 +1462,7 @@ class KimiKDAAttention(nn.Module):
             # fused decode kernel writes. Without it the state comes back
             # K-first and decode reads it transposed.
             state_v_first=True,
+            **extra,
         )
 
     def _prefill_kda(self, q, k, v, gate, beta, initial, ckpt):
@@ -1470,7 +1476,9 @@ class KimiKDAAttention(nn.Module):
         tokens, cu = ckpt["kda_tokens"], ckpt["kda_cu"]
         q, k, v, gate, beta = (x.index_select(1, tokens) for x in (q, k, v, gate, beta))
         initial = initial.index_select(0, ckpt["kda_rows"])
-        out, state = self._run_kda(q, k, v, gate, beta, initial, cu, True)
+        out, state = self._run_kda(
+            q, k, v, gate, beta, initial, cu, True, cu_cpu=ckpt.get("kda_cu_cpu")
+        )
         return out[:, :num_tokens], state[:num_rows], state[num_rows:]
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -1614,7 +1622,15 @@ class KimiKDAAttention(nn.Module):
                 )
             else:
                 kda_out, last_state = self._run_kda(
-                    q, k, v, gate, beta, initial, query_start_loc, True
+                    q,
+                    k,
+                    v,
+                    gate,
+                    beta,
+                    initial,
+                    query_start_loc,
+                    True,
+                    cu_cpu=getattr(kda_metadata, "non_spec_query_start_loc_cpu", None),
                 )
                 head_states = last_state
             # last_state already has ssm_state's dtype (fla preserves the
