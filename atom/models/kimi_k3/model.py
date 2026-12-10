@@ -22,6 +22,7 @@ from einops import rearrange
 from torch import nn
 
 from atom.config import Config, QuantizationConfig, get_current_atom_config
+from atom.distributed.tp_row_comm import SITE_MOE_INPUT
 from atom.distributed.tp_rows import TpRowShard
 from atom.model_ops.attention_mla import MLAModules, qrep_tp_override
 from atom.model_ops.attention_residual import AttnRes
@@ -2165,7 +2166,11 @@ class KimiDecoderLayer(nn.Module):
             attn_out = tensor_model_parallel_all_reduce(attn_partial)
             return self._mlp(attn_out, prefix_sum, block_residual)
         rows = TpRowShard(
-            attn_partial.shape[0], moe.tp_size, get_tensor_model_parallel_rank()
+            attn_partial.shape[0],
+            moe.tp_size,
+            get_tensor_model_parallel_rank(),
+            # NCCL unless ATOM_K3_ROW_TAIL_COMM picks an aiter backend.
+            row_tail=True,
         )
         window = self.mlp_attn_res.window(block_residual)
         hidden_rows, prefix_rows = self.mlp_attn_res(
@@ -2173,7 +2178,9 @@ class KimiDecoderLayer(nn.Module):
             None if window is None else rows.shard(window),
             rows.scatter(attn_partial),
         )
-        residual = moe.row_sharded_moe(rows.gather(hidden_rows), rows, prefix_rows)
+        residual = moe.row_sharded_moe(
+            rows.gather(hidden_rows, SITE_MOE_INPUT), rows, prefix_rows
+        )
         return residual, torch.zeros_like(residual), torch.zeros_like(residual)
 
     def forward(

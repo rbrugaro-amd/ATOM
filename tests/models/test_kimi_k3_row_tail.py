@@ -15,19 +15,20 @@ import torch
 from aiter_stub import atom_without_aiter
 from torch import nn
 
-kimi = module_dispatch_ops = kimi_k3_ops = tp_rows = None
+kimi = module_dispatch_ops = kimi_k3_ops = tp_rows = tp_row_comm = None
 
 
 @pytest.fixture(scope="module", autouse=True)
 def imported_modules():
-    global kimi, module_dispatch_ops, kimi_k3_ops, tp_rows
+    global kimi, module_dispatch_ops, kimi_k3_ops, tp_rows, tp_row_comm
     with atom_without_aiter() as load:
         kimi = load("atom.models.kimi_k3.model")
         module_dispatch_ops = load("atom.model_ops.module_dispatch_ops")
         kimi_k3_ops = load("atom.model_ops.kimi_k3")
         tp_rows = load("atom.distributed.tp_rows")
+        tp_row_comm = load("atom.distributed.tp_row_comm")
         yield
-    kimi = module_dispatch_ops = kimi_k3_ops = tp_rows = None
+    kimi = module_dispatch_ops = kimi_k3_ops = tp_rows = tp_row_comm = None
 
 
 WORLD, HIDDEN, LATENT, EXPERTS = 8, 16, 8, 4
@@ -553,6 +554,82 @@ def test_row_sharded_layer_sums_to_the_base(logged, monkeypatch, tokens, layer_n
         assert torch.equal(kimi.KimiDecoderLayer.aux_hidden_state(got), residual)
         cloned = tuple(x.clone() for x in got)
         assert torch.equal(kimi.KimiDecoderLayer.aux_hidden_state(cloned), residual)
+
+
+class _AlwaysCustom:
+    """A custom all-reduce communicator that takes every row-tail call."""
+
+    disabled = False
+
+    def _has_gather_scatter_kernel(self):
+        return True
+
+    def should_custom_rs(self, x, dim):
+        return True
+
+    def should_custom_ag(self, x):
+        return True
+
+
+@pytest.mark.parametrize("layer_num", [4, 5], ids=["block-closes", "mid-block"])
+@pytest.mark.parametrize("tokens", [4096, 4101])
+def test_row_tail_comm_backend_keeps_the_layer_bit_for_bit(
+    logged, monkeypatch, tokens, layer_num
+):
+    """ATOM_K3_ROW_TAIL_COMM routes all five row-tail collectives to the
+    backend; with exact collectives the layer output is unchanged."""
+    layers = _layers(layer_num)
+    inputs = _inputs(tokens)
+    plain = logged(lambda rank: layers[rank](None, *(x.clone() for x in inputs)))
+
+    monkeypatch.setenv("ATOM_K3_ROW_TAIL_COMM", "ca")
+    comms, custom = {}, threading.local()
+
+    def comm_for(group):
+        rank = kimi.get_tensor_model_parallel_rank()
+        if rank not in comms:
+
+            def reduce_scatter_tensor(x, use_custom=False, dim=0):
+                custom.flags.append(("reduce_scatter", use_custom))
+                return group.reduce_scatter_tensor(x, use_custom=use_custom, dim=dim)
+
+            def all_gather(x, use_custom=False, dim=0):
+                custom.flags.append(("all_gather", use_custom))
+                return group.all_gather(x, use_custom=use_custom, dim=dim)
+
+            backend_group = SimpleNamespace(
+                world_size=WORLD,
+                device_communicator=SimpleNamespace(ca_comm=_AlwaysCustom()),
+                reduce_scatter_tensor=reduce_scatter_tensor,
+                all_gather=all_gather,
+            )
+            comms[rank] = tp_row_comm.RowComm(
+                backend_group, "ca", vote=lambda g, ok: ok
+            )
+        return comms[rank]
+
+    monkeypatch.setattr(tp_rows, "row_tail_comm", comm_for)
+
+    def forward(rank):
+        custom.flags = []
+        out = layers[rank](None, *(x.clone() for x in inputs))
+        return out, custom.flags
+
+    routed = logged(forward)
+    for (want, want_log), ((got, flags), log) in zip(plain, routed):
+        assert log == want_log
+        assert flags == [
+            ("reduce_scatter", True),
+            ("all_gather", True),
+            ("reduce_scatter", True),
+            ("reduce_scatter", True),
+            ("all_gather", True),
+        ]
+        assert all(torch.equal(a, b) for a, b in zip(got, want))
+    assert all(
+        c.calls == {("reduce_scatter", "ca"): 3, ("all_gather", "ca"): 2}
+        for c in comms.values()
+    )
 
 
 @pytest.mark.parametrize(
