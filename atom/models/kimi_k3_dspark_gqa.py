@@ -83,6 +83,7 @@ from atom.spec_decode.dspark_window_ring import (
     ring_block_slots,
     ring_window_avail,
 )
+from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -363,12 +364,14 @@ class KimiK3DSparkGQA(DSparkDraftModel):
         # Aux fusion: [N, hidden * len(target_layer_ids)] -> [N, hidden].
         # Replicated: the aux hidden states arrive replicated, and a
         # row-parallel split would cost an all-reduce every drafting step.
-        self.fc = ReplicatedLinear(
-            self.hidden_size * len(config.dspark_target_layer_ids),
-            self.hidden_size,
-            bias=False,
-            prefix="fc",
-        )
+        # ATOM_K3_DSPARK_FC_TP: split the output columns over TP and
+        # all-gather them instead (`build_context_fc`): each rank reads 1/TP
+        # of the ~0.5 GB weight.
+        fc_in = self.hidden_size * len(config.dspark_target_layer_ids)
+        if envs.ATOM_K3_DSPARK_FC_TP:
+            self.fc = self.build_context_fc(fc_in, self.hidden_size)
+        else:
+            self.fc = ReplicatedLinear(fc_in, self.hidden_size, bias=False, prefix="fc")
         self.hidden_norm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
 
         self.layers = nn.ModuleList(

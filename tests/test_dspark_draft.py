@@ -628,3 +628,59 @@ def test_a_draft_ignores_the_targets_quantization():
             draft_quant_config(fp8, draft="test")
         accepted = draft_quant_config(fp8, draft="test", accepted={_spec_of(fp8)})
         assert accepted.quant_method == "fp8"
+
+
+@pytest.mark.parametrize("custom", [True, False])
+def test_context_fc_out_gathers_each_ranks_columns(custom):
+    """With ``fc``'s output columns split over TP (`build_context_fc`, ported
+    from ROCm/ATOM#4300 for ATOM_K3_DSPARK_FC_TP), `context_fc_out` gathers
+    every rank's along the last dim -- the whole projection -- through aiter's
+    custom all-gather only where it takes the size (``should_custom_ag``)."""
+    import torch
+    from torch import nn
+
+    from atom.models.dspark_draft import DSparkDraftModel
+
+    torch.manual_seed(0)
+    tp, rank, rows, hidden = 4, 1, 3, 16
+    taps = [torch.randn(rows, hidden) for _ in "ab"]
+    full = nn.Linear(2 * hidden, hidden, bias=False)
+    shards = full.weight.detach().chunk(tp, dim=0)
+    calls = []
+
+    class _Group:
+        device_communicator = types.SimpleNamespace(
+            ca_comm=types.SimpleNamespace(should_custom_ag=lambda out: custom)
+        )
+
+        def all_gather(self, out, use_custom, dim):
+            calls.append((use_custom, dim))
+            x = torch.cat(taps, dim=-1)
+            parts = [x @ w.t() for w in shards]
+            assert torch.equal(out, parts[rank])
+            return torch.cat(parts, dim=dim)
+
+    draft = DSparkDraftModel()
+    draft.fc = nn.Linear(2 * hidden, hidden // tp, bias=False)
+    draft.fc.weight.data = shards[rank].clone()
+    draft._fc_group, draft._fc_custom_ag = _Group(), True
+    torch.testing.assert_close(draft.context_fc_out(taps), full(torch.cat(taps, -1)))
+    assert calls == [(custom, -1)]
+    # the env opt-out keeps NCCL whatever the size
+    draft._fc_custom_ag = False
+    draft.context_fc_out(taps)
+    assert calls[-1] == (False, -1)
+    # a replicated fc (the class default) gathers nothing
+    del draft._fc_group
+    draft.fc = full
+    assert torch.equal(draft.context_fc_out(taps), full(torch.cat(taps, -1)))
+    assert len(calls) == 2
+
+
+def test_k3_dspark_fc_tp_off_by_default(monkeypatch):
+    from atom.utils import envs
+
+    monkeypatch.delenv("ATOM_K3_DSPARK_FC_TP", raising=False)
+    assert not envs.ATOM_K3_DSPARK_FC_TP
+    monkeypatch.setenv("ATOM_K3_DSPARK_FC_TP", "1")
+    assert envs.ATOM_K3_DSPARK_FC_TP

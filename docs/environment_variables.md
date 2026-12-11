@@ -245,6 +245,7 @@ The two backend switches apply only to Qwen3.8-Flash-Next, in native ATOM and th
 | **ATOM_K3_AKR_MOE_MAX_M** | int | 192 | With ATOM_K3_AKR_MOE: the widest step (rows) the chain takes (1 .. 192). |
 | **ATOM_K3_DSA_INDEXER_STREAM** | bool | 0 | Kimi-K3.1 DCP decode: each DSA layer runs its candidate exchange (index logits, top-k, score all-gather, merge, pack) on the layer's alt stream, beside the MLA query/KV prologue and `g_proj` on the main stream; the layer's sparse MLA waits for it. Graph-safe (fork and join inside the step); not under TBO. Off: one stream. |
 | **ATOM_K3_DSA_FUSED_COMBINE** | bool | 0 | Kimi-K3.1 DCP8 decode: each DSA layer's V up-projection of all 96 heads, DCP LSE combine and sigmoid output gate run as one Inferact/amd-kernels launch (`dcp8_lse_combine_vup_mla_h12_kv512`, FlyDSL), with a bf16 W_UV (dequantized kv_b_proj, ~12.6 MB a DSA layer a rank). Needs `amd_kernels` importable and project-before-merge; rows past 256, or a layer the kernel rejects, keep the production tail (logged once). Not bit-identical: bf16 W_UV instead of per-tensor FP8. |
+| **ATOM_K3_DSPARK_FC_TP** | bool | 0 | Kimi-K3 DSpark GQA draft: build the context projection `fc` (bf16 [hidden * 5 -> hidden], ~0.5 GB) as a `ColumnParallelLinear` and all-gather its output columns (aiter custom all-gather where it takes the size), instead of a `ReplicatedLinear` every rank reads whole (ROCm/ATOM#4300's split, for MiniMax-M3.1). Same math: the K reduction stays whole on every rank. |
 
 ### MiniMax-M3
 
