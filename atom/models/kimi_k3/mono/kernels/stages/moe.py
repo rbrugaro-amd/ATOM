@@ -877,18 +877,30 @@ def claim_ug_task(c, total):
         fx.ptr_store(fx.Int32(task), c["scan"])
 
 
+def ug_first(c, bid, nu):
+    """The CTA's first ug task's claim (the next task's, into LDS ``scan[0]``)
+    and weights (``ug_loads``), issued as soon as the route table is built:
+    ``run_ug``'s start, which ``ug_early`` builds issue before the latent
+    gather (they need only the route). -> the weights."""
+    total = nu * UG_GROUPS
+    claim_ug_task(c, total)
+    return ug_loads(c, fx.min(BLOCKS - 1 - bid, total - 1))
+
+
 @traced
-def run_ug(c, bid, nu):
+def run_ug(c, bid, nu, first=None):
     """Every ug task of the step's union: the first round placed (reversed:
     its leftover tasks go to the high CTAs, whose early work ends first), the
     rest from the queue. A task's weights are in flight under the one before
     it (past the end: the last task's, cache hits), and its claim one task
-    further ahead: the atomic's round trip under a whole task."""
+    further ahead: the atomic's round trip under a whole task. ``first``:
+    ``ug_first``'s weights, already issued (its claim made)."""
     total = nu * UG_GROUPS
     last = total - 1
     task = BLOCKS - 1 - bid
-    claim_ug_task(c, total)
-    ops = ug_loads(c, fx.min(task, last))
+    # a Python choice, not a traced ``if``: a name an ``if``'s branches bind
+    # is not seen past it
+    ops = ug_first(c, bid, nu) if first is None else first
     gpu.barrier()
     nxt = fx.ptr_load(c["scan"])
     while task < total:

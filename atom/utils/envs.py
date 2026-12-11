@@ -818,6 +818,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_K3_MONO_K2_PEER_BATCH": lambda: int(
         os.getenv("ATOM_K3_MONO_K2_PEER_BATCH", "0")
     ),
+    # Kimi-K3 mono K2: each CTA claims its first ug task and issues its expert
+    # weights as soon as the route table is built, before it gathers the
+    # latent, so the routed-weight stream starts under the latent's wait.
+    # Same arithmetic: bit-identical. Default off.
+    "ATOM_K3_MONO_K2_UG_EARLY": lambda: os.getenv("ATOM_K3_MONO_K2_UG_EARLY", "0")
+    == "1",
     # Kimi-K3 mono K2 at 65 .. 80 rows: a slot whose picks include latent rows
     # past the 64 in LDS runs its ug tiles mixed -- each MFMA column loads its
     # B operand from LDS or the peer buffer, where its row is -- instead of a

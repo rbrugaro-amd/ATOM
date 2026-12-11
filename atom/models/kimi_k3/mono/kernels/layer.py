@@ -113,6 +113,10 @@ class K2Build:
     # flight ahead of their MFMAs, instead of one load a step
     # (``moe.ug_tile``); 0: one at a time
     peer_batch: int = field(default=0, metadata={"sym": "pb", "sym_omit": 0})
+    # ``ug_early``: the CTA's first ug task claimed and its weights issued once
+    # the route table is built, before the latent gather (``k2b.load_latq``),
+    # so the expert stream starts under the latent's wait, not after it
+    ug_early: bool = field(default=False, metadata={"sym": "ue", "sym_omit": False})
     # ``mixed_tile`` (65 .. 80 rows): a slot's picks of LDS rows and of rows
     # past them share its ug tiles, each MFMA column loading its B operand from
     # where its row is (``k2b.ug_tile``), instead of a second tile pass (MFMAs
@@ -548,9 +552,11 @@ def build(key: K2Build):
         enter_stage("k2.ug")
         nu = k2b.load_route(c)
         stamp(on, tls, tid, 11)
+        # a Python choice, not a traced ``if`` (whose bound names stay inside)
+        first = k2b.ug_first(c, bid, nu) if key.ug_early else None
         k2b.load_latq(c)
         stamp(on, tls, tid, 12)
-        k2b.run_ug(c, bid, nu)
+        k2b.run_ug(c, bid, nu, first)
         stamp(on, tls, tid, 3)
         # the shared SiTU after ug, on the shared down's CTAs: only the shared
         # down reads it (before ug it held the AttnRes CTAs' ug start back)
