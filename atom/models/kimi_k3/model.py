@@ -36,6 +36,7 @@ from atom.model_ops.fla_ops.fused_sigmoid_gating import (
     fused_sigmoid_gating_delta_rule_update,
 )
 from atom.model_ops.fla_ops.replayssm import (
+    kda_onorm_counts,
     replayssm_kda_fused_update,
     replayssm_sigmoid_gating_delta_rule,
 )
@@ -1326,6 +1327,10 @@ class KimiKDAAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )
+        # ATOM_KIMI_KDA_ONORM_FUSION: the fused decode kernel runs o_norm and
+        # its per-token quant itself (only where o_norm would fuse that quant).
+        self.onorm_fusion = bool(envs.ATOM_KIMI_KDA_ONORM_FUSION) and o_norm_fuses_quant
+        self._onorm_counts = None
 
         # The decoder's input_layernorm can fuse its activation quant into the
         # single fused in_proj GEMM (q|k|v|g|b|f_a) that consumes the normed hidden
@@ -1411,6 +1416,8 @@ class KimiKDAAttention(nn.Module):
             ],
             dim=0,
         ).contiguous()
+        if self.onorm_fusion:
+            self._onorm_counts = kda_onorm_counts(self.in_proj.weight.device)
         self._in_proj_fused = True
 
     def _init_fused_kda_decode(self) -> None:
@@ -1648,6 +1655,21 @@ class KimiKDAAttention(nn.Module):
             )
 
         conv_weights = self.conv_weight
+        # ATOM_KIMI_KDA_ONORM_FUSION: o_proj's FP8 input and per-token scale,
+        # written by the fused kernel's epilogue.
+        onorm = None
+        if fused and self.onorm_fusion and self._onorm_counts is not None:
+            onorm = (
+                self.o_norm.weight,
+                out_gate,
+                self.o_norm.variance_epsilon,
+                fused_in.new_empty(
+                    (num_actual_tokens, self.local_proj_size),
+                    dtype=self.o_norm.quant_dtype,
+                ),
+                fused_in.new_empty((num_actual_tokens, 1), dtype=torch.float32),
+                self._onorm_counts,
+            )
         state_indices = kda_metadata.non_spec_state_indices_tensor
         # Slot the incoming state is READ from. It differs from the write slot
         # for exactly one forward: the prefix-cache hit that forks off a
@@ -1765,6 +1787,7 @@ class KimiKDAAttention(nn.Module):
                 o=out,
                 lower_bound=self._kda_gate_lower_bound,
                 fork_slots=kda_metadata.replayssm_fork_slots,
+                **({} if onorm is None else {"onorm": onorm}),
             )
         elif kda_metadata.num_decodes > 0:
             # Slice the per-token cache-slot indices once (used for both the
@@ -1934,6 +1957,8 @@ class KimiKDAAttention(nn.Module):
         else:
             out.zero_()
 
+        if onorm is not None:
+            return self.o_proj(onorm[3], x_scale=onorm[4])
         normed = self.o_norm(
             out,
             rearrange(out_gate, "t (h d) -> t h d", d=self.head_dim),

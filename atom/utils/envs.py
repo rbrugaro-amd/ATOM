@@ -840,6 +840,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the K/V clamp and the cache write in one Triton launch
     # (`triton_block_qkv_norm_rope_cache`) instead of five.
     "ATOM_K3_DSPARK_QK_FUSED": lambda: os.getenv("ATOM_K3_DSPARK_QK_FUSED", "0") == "1",
+    # Kimi-K3 decode fusion (KimiKDAAttention, gfx950): a decode / verify step on
+    # the fused conv + f_b + ReplaySSM Triton kernel (`replayssm_kda_fused_update`)
+    # also applies the KDA output norm (rmsnorm * w * sigmoid(gate)) and o_proj's
+    # per-token FP8 quant, in the launch's last program of each sequence, in place
+    # of the separate `_rmsnorm_gated_fp8_per_token` launch. Same math, same input
+    # (the bf16 output rows). The gfx950 counterpart of ROCm/ATOM#4413's flag of
+    # the same name (gfx1250 Gluon kernel, per-1x128 E8M0 quant). Default off.
+    "ATOM_KIMI_KDA_ONORM_FUSION": lambda: (
+        os.getenv("ATOM_KIMI_KDA_ONORM_FUSION", "0") == "1"
+    ),
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8

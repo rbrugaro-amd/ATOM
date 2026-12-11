@@ -487,3 +487,42 @@ def test_prefill_and_empty_steps_keep_existing_behavior(modules, monkeypatch, pr
     out = c.attn._forward_impl(c.hidden)
     assert not c.calls.fused and len(c.calls.conv) == int(prefill)
     torch.testing.assert_close(out, torch.full_like(out, 3 if prefill else 0))
+
+
+@pytest.mark.parametrize("verify", [False, True], ids=["decode", "verify"])
+def test_onorm_fusion_hands_o_proj_the_kernels_quantized_rows(
+    modules, monkeypatch, verify
+):
+    """ATOM_KIMI_KDA_ONORM_FUSION: the fused launch gets the output norm's
+    operands and o_proj takes its FP8 rows; the separate o_norm never runs."""
+    c = layer_case(modules, monkeypatch, verify)
+    c.attn.onorm_fusion = True
+    c.attn.o_norm.quant_dtype = torch.float8_e4m3fn
+    c.attn._onorm_counts = torch.zeros(16, dtype=torch.int32)
+    seen = []
+    monkeypatch.setattr(
+        c.attn.o_proj, "forward", lambda x, x_scale=None: seen.append((x, x_scale))
+    )
+    c.attn._forward_impl(c.hidden)
+    ((_, kw),) = c.calls.fused
+    assert kw["ONORM"] and kw["HVP"] == 2 and not c.calls.outputs
+    rows = c.hidden.shape[0]
+    assert kw["onorm_y"].shape == (rows, 256)
+    assert kw["onorm_y"].dtype == torch.float8_e4m3fn
+    assert kw["onorm_y_scale"].shape == (rows, 1)
+    assert kw["onorm_count"] is c.attn._onorm_counts
+    assert kw["onorm_w"] is c.attn.o_norm.weight
+    assert kw["onorm_eps"] == c.attn.o_norm.variance_epsilon
+    projected = c.calls.gemms[0][1]
+    torch.testing.assert_close(kw["onorm_gate"], projected[:, 768:1024])
+    assert kw["stride_onorm_gate_token"] == projected.stride(0)
+    ((x, x_scale),) = seen
+    assert x is kw["onorm_y"] and x_scale is kw["onorm_y_scale"]
+
+
+def test_onorm_fusion_off_by_default_keeps_the_norm_launch(modules, monkeypatch):
+    c = layer_case(modules, monkeypatch, True)
+    assert not c.attn.onorm_fusion
+    c.attn._forward_impl(c.hidden)
+    ((_, kw),) = c.calls.fused
+    assert not kw["ONORM"] and len(c.calls.outputs) == 1

@@ -2088,6 +2088,57 @@ def _kda_token_update(b_h, b_o, b_u, row, i_t, o_t):
     return b_h, b_o, b_u
 
 
+@triton.jit
+def _kda_onorm_rows(
+    o,
+    gate,
+    onorm_w,
+    y,
+    y_scale,
+    bos,
+    T,
+    eps,
+    fp8_max,
+    stride_gate_token,
+    stride_y_token,
+    HV: tl.constexpr,
+    HVP: tl.constexpr,
+    K: tl.constexpr,
+):
+    """KDA's output norm (rmsnorm over each head * weight * sigmoid(gate)) and
+    o_proj's per-token FP8 quant of rows [bos, bos + T): the body of
+    `_rmsnorm_gated_fp8_per_token_kernel` (kimi_k3/activations.py), token by
+    token, on the bf16 rows this launch stored in ``o``."""
+    heads = tl.arange(0, HVP)
+    cols = tl.arange(0, K)
+    m_h = (heads < HV)[:, None]
+    h_safe = tl.where(heads < HV, heads, 0).to(tl.int64)
+    w = tl.load(onorm_w + cols).to(tl.float32)
+    for i_t in range(T):
+        tok = bos + i_t
+        x = tl.load(
+            o + (tok * HV + h_safe[:, None]) * K + cols[None, :], mask=m_h, other=0.0
+        ).to(tl.float32)
+        var = tl.sum(x * x, axis=1) / K
+        rstd = 1.0 / tl.sqrt(var + eps)
+        g = tl.load(
+            gate + tok * stride_gate_token + h_safe[:, None] * K + cols[None, :],
+            mask=m_h,
+            other=0.0,
+        ).to(tl.float32)
+        normed = (x * rstd[:, None] * w[None, :]) * tl.sigmoid(g)
+        amax = tl.max(tl.abs(normed))
+        scale = amax / fp8_max
+        inv = tl.where(scale > 0.0, 1.0 / scale, 0.0)
+        q = tl.minimum(tl.maximum(normed * inv, -fp8_max), fp8_max)
+        tl.store(
+            y + tok * stride_y_token + h_safe[:, None] * K + cols[None, :],
+            q.to(y.dtype.element_ty),
+            mask=m_h,
+        )
+        tl.store(y_scale + tok, scale)
+
+
 @triton.jit(do_not_specialize=["T_MAX", "CAP"])
 def _replayssm_kda_fused_kernel(
     x,
@@ -2110,10 +2161,19 @@ def _replayssm_kda_fused_kernel(
     conv_idx,
     conv_idx_in,
     num_accepted,
+    onorm_w,
+    onorm_gate,
+    onorm_y,
+    onorm_y_scale,
+    onorm_count,
     scale,
     LOWER_BOUND,
     T_MAX,
     CAP,
+    onorm_eps,
+    onorm_fp8_max,
+    stride_onorm_gate_token,
+    stride_onorm_y_token,
     HV: tl.constexpr,
     K: tl.constexpr,
     F: tl.constexpr,
@@ -2142,6 +2202,8 @@ def _replayssm_kda_fused_kernel(
     HAS_NUM_ACCEPTED: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
     DOT_MODE: tl.constexpr,
+    ONORM: tl.constexpr = False,
+    HVP: tl.constexpr = 16,
 ):
     KQ: tl.constexpr = K // 4
     i_nh = tl.program_id(0)
@@ -2156,6 +2218,24 @@ def _replayssm_kda_fused_kernel(
     if (slot < 0) | (coord_in < 0):  # padded / idle batch entry
         o_k = tl.arange(0, K)
         zero_pad_output(o + (bos * HV + i_hv) * K + o_k, T, o_k < K, HV * K)
+        if ONORM:
+            # The output norm of +0 rows: +0 codes, scale 0, as the unfused
+            # norm writes them. Each head its slice; head 0 the scales.
+            o_tk = tl.arange(0, BT)
+            m_pad = (o_tk < T)[:, None]
+            p_y = onorm_y + (bos + o_tk[:, None]) * stride_onorm_y_token
+            p_y += i_hv * K + o_k[None, :]
+            tl.store(
+                p_y,
+                tl.zeros([BT, K], tl.float32).to(onorm_y.dtype.element_ty),
+                mask=m_pad,
+            )
+            if i_hv == 0:
+                tl.store(
+                    onorm_y_scale + bos + o_tk,
+                    tl.zeros([BT], tl.float32),
+                    mask=o_tk < T,
+                )
         return
     coord_out = tl.load(conv_idx + i_n * stride_conv_idx).to(tl.int64)
     if HAS_NUM_ACCEPTED:
@@ -2307,6 +2387,56 @@ def _replayssm_kda_fused_kernel(
     p_bu += (base + o_t[None, :]) * stride_bufu_pos
     tl.store(p_bu, b_u.to(buf_u.dtype.element_ty), mask=m_t)
 
+    if ONORM:
+        # The output norm and o_proj's per-token quant read every head of a
+        # token, which this launch spreads over HV programs: the last of a
+        # sequence's programs to finish runs them for its rows. Its acquire
+        # pairs with the other programs' release of their `o` rows; it resets
+        # the sequence's counter for the next layer.
+        tl.debug_barrier()
+        arrived = tl.atomic_add(onorm_count + i_n, 1, sem="acq_rel", scope="gpu")
+        if arrived == HV - 1:
+            tl.debug_barrier()
+            _kda_onorm_rows(
+                o,
+                onorm_gate,
+                onorm_w,
+                onorm_y,
+                onorm_y_scale,
+                bos,
+                T,
+                onorm_eps,
+                onorm_fp8_max,
+                stride_onorm_gate_token,
+                stride_onorm_y_token,
+                HV,
+                HVP,
+                K,
+            )
+            tl.store(onorm_count + i_n, 0)
+
+
+_ONORM_COUNTS: dict = {}
+
+
+def kda_onorm_counts(device: torch.device) -> torch.Tensor:
+    """The per-sequence arrival counters of the fused KDA output norm
+    (``replayssm_kda_fused_update(onorm=...)``): zeros at rest, since each
+    launch's last program resets its sequence's. One buffer per device, shared
+    by every layer (their launches are stream-ordered). Take it at load time,
+    outside any capture."""
+    device = torch.device(device)
+    key = (device.type, device.index)
+    counts = _ONORM_COUNTS.get(key)
+    if counts is None:
+        counts = torch.zeros(_ONORM_MAX_SEQS, dtype=torch.int32, device=device)
+        _ONORM_COUNTS[key] = counts
+    return counts
+
+
+# More sequences than one launch ever takes (the one-wave guard: CUs / heads).
+_ONORM_MAX_SEQS = 1024
+
 
 def replayssm_kda_fused_update(
     mixed_qkv: torch.Tensor,
@@ -2332,6 +2462,7 @@ def replayssm_kda_fused_update(
     scale: float | None = None,
     lower_bound: float | None = None,
     fork_slots: torch.Tensor | None = None,
+    onorm: tuple | None = None,
 ) -> torch.Tensor:
     """Kimi-K3's KDA decode / verify step from the in_proj output, in one kernel.
 
@@ -2351,6 +2482,15 @@ def replayssm_kda_fused_update(
     decode step. A sequence whose conv read slot is PAD or whose ReplaySSM
     slot is negative is skipped whole. Returns the ``[T, HV, K]`` output,
     written into ``o`` when given.
+
+    ``onorm`` (``ATOM_KIMI_KDA_ONORM_FUSION``): ``(weight, gate, eps, y,
+    y_scale, counts)`` (``counts``: `kda_onorm_counts`), KDA's output norm ``rmsnorm(o) * weight * sigmoid(gate)`` over
+    each head and o_proj's per-token FP8 quant, run by the same launch on the
+    rows it stored in ``o``: ``y`` ``[T, HV * K]`` (FP8) and ``y_scale``
+    ``[T, 1]`` (fp32) get what `rmsnorm_gated`'s per-token quant would write
+    from ``o``. ``gate`` is ``[T, HV * K]`` with a unit column stride (a column
+    slice of the in_proj output); ``weight`` ``[K]``. A padded sequence gets
+    +0 codes and a 0 scale.
     """
     T_tot = mixed_qkv.shape[0]
     _, HV, V, K = ckpt.shape
@@ -2388,6 +2528,18 @@ def replayssm_kda_fused_update(
     # What the token loop reads per token and head, worked out up front.
     rows = mixed_qkv.new_empty(T_tot, HV, 4, K, dtype=torch.float32)
 
+    if onorm is not None:
+        on_w, on_gate, on_eps, on_y, on_ys, on_count = onorm
+        assert on_w.shape == (K,) and on_w.is_contiguous()
+        assert on_gate.shape == (T_tot, HV * K) and on_gate.stride(-1) == 1
+        assert on_y.shape == (T_tot, HV * K) and on_y.stride(-1) == 1
+        assert on_ys.shape[0] == T_tot and on_ys.is_contiguous()
+        assert on_count.dtype == torch.int32 and on_count.numel() >= N
+        on_fp8_max = float(torch.finfo(on_y.dtype).max)
+    else:
+        on_w = on_gate = on_y = on_ys = on_count = o
+        on_eps, on_fp8_max = 0.0, 1.0
+
     _replayssm_kda_fused_kernel[(N * HV,)](
         x=mixed_qkv,
         f_a=f_a,
@@ -2409,10 +2561,19 @@ def replayssm_kda_fused_update(
         conv_idx=conv_state_indices,
         conv_idx_in=conv_state_indices_in,
         num_accepted=num_accepted_tokens,
+        onorm_w=on_w,
+        onorm_gate=on_gate,
+        onorm_y=on_y,
+        onorm_y_scale=on_ys,
+        onorm_count=on_count,
         scale=scale,
         LOWER_BOUND=0.0 if lower_bound is None else lower_bound,
         T_MAX=max_query_len,
         CAP=cap,
+        onorm_eps=float(on_eps),
+        onorm_fp8_max=on_fp8_max,
+        stride_onorm_gate_token=on_gate.stride(0),
+        stride_onorm_y_token=on_y.stride(0),
         HV=HV,
         K=K,
         F=F,
@@ -2441,6 +2602,8 @@ def replayssm_kda_fused_update(
         HAS_NUM_ACCEPTED=num_accepted_tokens is not None,
         USE_LOWER_BOUND=lower_bound is not None,
         DOT_MODE=_replay_dot_mode(buf_u.dtype),
+        ONORM=onorm is not None,
+        HVP=1 << (HV - 1).bit_length(),
         num_warps=4,
     )
     return o
