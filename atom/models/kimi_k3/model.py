@@ -68,6 +68,7 @@ from atom.models.deepseek_v2 import (
     Indexer,
     indexer_projection_fusable,
 )
+from atom.models.kimi_k3 import akr_moe
 from atom.models.kimi_k3.mono.plan import kda_metadata as step_kda_metadata
 from atom.models.utils import (
     IntermediateTensors,
@@ -569,6 +570,20 @@ class KimiSparseMoeBlock(nn.Module):
         therefore treat ``first`` as the whole result and not as a routed
         partial that is still owed a shared add.
         """
+        # ATOM_K3_AKR_MOE: the amd_kernels latent-MoE decode chain (akr_moe), off
+        # by default; a step it does not take (rows, dtype, a rejected layer)
+        # runs the production path below
+        chain = akr_moe.layer_chain(self)
+        if (
+            chain is not None
+            and chain.eligible(hidden_states)
+            and not torch.compiler.is_compiling()
+        ):
+            # a second (zero) tensor: the deferral callers (the post-attention
+            # op) take two; the first is the whole output
+            return chain.forward(self, hidden_states), chain.deferred(
+                hidden_states.shape[0]
+            )
         if self._use_dual_stream:
             if self._defer_shared_add:
                 # maybe_dual_stream_split_forward hands both branches back unsummed,
