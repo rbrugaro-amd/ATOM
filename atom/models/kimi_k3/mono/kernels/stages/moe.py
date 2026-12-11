@@ -1009,6 +1009,22 @@ def latq_peer_words(c, t, st, kb):
     )
 
 
+def ug_b_operand(c, i, st, t, kb, ahead, depth, peer):
+    """``ug_tile``'s B operand of K step ``st`` (the i-th of the wave's) for
+    this lane's pick of token t: from LDS, or the peer buffer (``peer``;
+    loaded ahead, ``ahead[i]``, at a ``peer_batch`` depth)."""
+    if depth > 0:
+        return ahead[i]
+    if peer:
+        return latq_peer_words(c, t, st, kb)
+    return fx.Vector(
+        fx.ptr_load(
+            c["latq"] + (t * (LAT // 8) + st * 16 + kb * 4),
+            result_type=fx.Vector.make_type(4, fx.Int32),
+        )
+    )
+
+
 @traced
 def ug_tile(c, task, ops, first, count, peer=False):
     """``stage_ug``'s pass over the picks at first .. first + min(count, 16)
@@ -1028,21 +1044,20 @@ def ug_tile(c, task, ops, first, count, peer=False):
     t = fx.ptr_load(rt["order"] + first + fx.min(lane % 16, cnt - 1)) // TOPK
     kb = lane // 16
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
+    # ``peer_batch`` (D): the peer loads of K steps i .. i + D - 1 in flight
+    # while step i multiplies, so the tile waits about ceil(steps / D) round
+    # trips, not one a step; the same words in the same MFMA order
+    depth = min(c.get("peer_batch", 0), len(steps)) if peer else 0
+    ahead = [latq_peer_words(c, t, steps[j], kb) for j in range(depth)]
     for i in range_constexpr(len(steps)):
         st = steps[i]
-        if const_expr(peer):
-            bw = latq_peer_words(c, t, st, kb)
-        else:
-            bw = fx.Vector(
-                fx.ptr_load(
-                    c["latq"] + (t * (LAT // 8) + st * 16 + kb * 4),
-                    result_type=fx.Vector.make_type(4, fx.Int32),
-                )
-            )
+        bw = ug_b_operand(c, i, st, t, kb, ahead, depth, peer)
         sb = (fx.ptr_load(c["latsc"] + (t * (LAT // 128) + st)) >> (kb * 8)) & 0xFF
         # the code's byte (st % 2) 2 + rg % 2 of the word; rg % 2 is the wave's
         sa = (sw[i // 2] >> ((st % 2) * 16 + (rg % 2) * 8)) & 0xFF
         acc = mfma_scaled(av[i], bw, acc, sa, sb, FP4, FP4, 0, 0)
+        if const_expr(depth > 0 and i + depth < len(steps)):
+            ahead.append(latq_peer_words(c, t, steps[i + depth], kb))
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
     # thread (pick column, intermediate column): g / u summed over the K

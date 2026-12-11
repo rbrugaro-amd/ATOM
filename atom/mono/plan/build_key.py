@@ -90,9 +90,14 @@ def kernel_symbol(stem, **params):
 
 def symbol_params(key) -> dict:
     """The fields that name the kernel symbol (``metadata={"sym": short name}``),
-    short name -> value, in field order."""
+    short name -> value, in field order. A field whose metadata also has
+    ``"sym_omit": v`` names it only at values other than v, so an option
+    added later leaves every existing build's symbol as it was."""
     return {
         f.metadata["sym"]: getattr(key, f.name)
         for f in fields(key)
         if "sym" in f.metadata
+        and not (
+            "sym_omit" in f.metadata and getattr(key, f.name) == f.metadata["sym_omit"]
+        )
     }

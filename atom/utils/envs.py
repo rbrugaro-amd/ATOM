@@ -811,6 +811,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_K3_MONO_ROUTE_STATS_EVERY": lambda: int(
         os.getenv("ATOM_K3_MONO_ROUTE_STATS_EVERY", "1")
     ),
+    # Kimi-K3 mono K2, 65 .. 80-row steps: a ug tile of latent rows past the
+    # 64 K2 holds in LDS keeps this many K steps' peer-buffer loads in flight
+    # ahead of their MFMAs (1 .. 14; 0, the default: one load a step, each
+    # waited for before its MFMA). Same words, same order: bit-identical.
+    "ATOM_K3_MONO_K2_PEER_BATCH": lambda: int(
+        os.getenv("ATOM_K3_MONO_K2_PEER_BATCH", "0")
+    ),
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8

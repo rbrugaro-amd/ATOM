@@ -106,6 +106,13 @@ class K2Build:
     # o_proj, shared_gate_up and shared_down are ``ptpc_fp8`` planes
     # (``preshuffle``) with a per-row fp32 scale (``gemv`` ``w8``), else bf16
     w8: bool = field(default=False, metadata={"sym": "q"})
+    # Options past r2c, each off by default (``k2_options``: their
+    # ATOM_K3_MONO_K2_* switches); off, a build is the one it was.
+    # ``peer_batch``: a ug tile of latent rows past ``LDS_LATENT_ROWS`` (an
+    # 65 .. 80-row step) keeps this many of its K steps' peer-buffer loads in
+    # flight ahead of their MFMAs, instead of one load a step
+    # (``moe.ug_tile``); 0: one at a time
+    peer_batch: int = field(default=0, metadata={"sym": "pb", "sym_omit": 0})
 
 
 ABI = KernelAbi(
@@ -417,6 +424,7 @@ def build(key: K2Build):
             "reset": reset,
             "debug": False,
             "w8": key.w8,
+            "peer_batch": key.peer_batch,
             "eps": key.eps,
             "out_eps": key.out_eps,
             "ln_eps": key.ln_eps,

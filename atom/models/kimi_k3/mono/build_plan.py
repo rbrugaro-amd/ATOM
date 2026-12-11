@@ -14,6 +14,16 @@ from atom.models.kimi_k3.mono.kernels import layer as k2
 from atom.models.kimi_k3.mono.kernels.attention import kda as k1
 from atom.mono.dsa_indexer import kernel as kix
 from atom.mono.runtime.consensus import MonoUnsupported
+from atom.utils import envs
+
+
+def k2_options() -> dict:
+    """K2's build options past r2c from their switches (``k2.K2Build``'s
+    fields after ``w8``), each off unless set: one dict every rank derives
+    alike from its environment."""
+    return {
+        "peer_batch": envs.ATOM_K3_MONO_K2_PEER_BATCH,
+    }
 
 
 @dataclass(frozen=True)
@@ -152,6 +162,7 @@ class K3Plan:
                 ln_eps=c.ln_eps,
                 w8=c.w8,
                 diag=self.diag,
+                **k2_options(),
             )
             for c in self.k2_layers
         }
