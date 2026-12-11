@@ -117,6 +117,9 @@ class K2Build:
     # the route table is built, before the latent gather (``k2b.load_latq``),
     # so the expert stream starts under the latent's wait, not after it
     ug_early: bool = field(default=False, metadata={"sym": "ue", "sym_omit": False})
+    # ``latq_batch``: the latent gather's passes polled this many at a time
+    # (``k2b.load_latq``; ROCm/ATOM#3895's LATQ_BATCH); 1: a poll a pass
+    latq_batch: int = field(default=1, metadata={"sym": "lb", "sym_omit": 1})
     # ``mixed_tile`` (65 .. 80 rows): a slot's picks of LDS rows and of rows
     # past them share its ug tiles, each MFMA column loading its B operand from
     # where its row is (``k2b.ug_tile``), instead of a second tile pass (MFMAs
@@ -434,6 +437,7 @@ def build(key: K2Build):
             "debug": False,
             "w8": key.w8,
             "peer_batch": key.peer_batch,
+            "latq_batch": key.latq_batch,
             "mixed_tile": key.mixed_tile,
             "eps": key.eps,
             "out_eps": key.out_eps,

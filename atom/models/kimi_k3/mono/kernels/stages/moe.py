@@ -821,30 +821,40 @@ def load_latq(c):
     s, tid = c["S"], c["tid"]
     lq = lds_latent_rows(s)
     nblk = s * (LAT // 32)
-    for i in range_constexpr((nblk + THREADS - 1) // THREADS):
-        b = fx.min(tid + THREADS * i, nblk - 1)
-        t = b // (LAT // 32)
-        kb = b % (LAT // 32)
-        w0 = t * (LAT // 8) + kb * 4
-        got = c["poll"](
-            [(c["peer"]["latq_own"], w0 + q, 1) for q in range(4)]
-            + [(c["peer"]["latsc_own"], t * (LAT // 32) + kb, 1)]
-        )
-        if const_expr(i == 0):
+    npass = (nblk + THREADS - 1) // THREADS
+    # ``latq_batch`` (ROCm/ATOM#3895's LATQ_BATCH): that many passes' pairs
+    # in one poll, a round trip a batch, not a pass; 1: a poll a pass
+    nb = max(1, c.get("latq_batch", 1))
+    for j in range_constexpr(-(-npass // nb)):
+        ids = list(range(j * nb, min(npass, (j + 1) * nb)))
+        bs = [fx.min(tid + THREADS * i, nblk - 1) for i in ids]
+        ts = [b // (LAT // 32) for b in bs]
+        kbs = [b % (LAT // 32) for b in bs]
+        w0s = [ts[p] * (LAT // 8) + kbs[p] * 4 for p in range(len(ids))]
+        specs = []
+        for p in range_constexpr(len(ids)):
+            specs += [(c["peer"]["latq_own"], w0s[p] + q, 1) for q in range(4)]
+            specs += [(c["peer"]["latsc_own"], ts[p] * (LAT // 32) + kbs[p], 1)]
+        # one batch past ``POLL_MAX`` too (as #3895): a split batch is a
+        # round trip a part again
+        got = c["poll"](specs) if nb == 1 else c["poll"](specs, len(specs))
+        if const_expr(j == 0):
             stamp(c["tl_on"], c["tls"], tid, 17)
-        # a step's four blocks are four adjacent lanes (nblk and THREADS are
-        # multiples of 4): their codes, each in its byte, summed across them
-        packed = butterfly(got[4][0] << ((kb % 4) * 8), (1, 2))
-        if tid + THREADS * i < nblk:
-            if const_expr(lq < s):
-                if t < lq:
+        for p in range_constexpr(len(ids)):
+            i, t, kb, w0 = ids[p], ts[p], kbs[p], w0s[p]
+            # a step's four blocks are four adjacent lanes (nblk and THREADS
+            # are multiples of 4): their codes, each in its byte, summed
+            packed = butterfly(got[5 * p + 4][0] << ((kb % 4) * 8), (1, 2))
+            if tid + THREADS * i < nblk:
+                if const_expr(lq < s):
+                    if t < lq:
+                        for q in range_constexpr(4):
+                            fx.ptr_store(got[5 * p + q][0], c["latq"] + (w0 + q))
+                else:
                     for q in range_constexpr(4):
-                        fx.ptr_store(got[q][0], c["latq"] + (w0 + q))
-            else:
-                for q in range_constexpr(4):
-                    fx.ptr_store(got[q][0], c["latq"] + (w0 + q))
-            if kb % 4 == 0:
-                fx.ptr_store(packed, c["latsc"] + (t * (LAT // 128) + kb // 4))
+                        fx.ptr_store(got[5 * p + q][0], c["latq"] + (w0 + q))
+                if kb % 4 == 0:
+                    fx.ptr_store(packed, c["latsc"] + (t * (LAT // 128) + kb // 4))
     gpu.barrier()
 
 

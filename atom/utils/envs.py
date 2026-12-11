@@ -824,6 +824,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Same arithmetic: bit-identical. Default off.
     "ATOM_K3_MONO_K2_UG_EARLY": lambda: os.getenv("ATOM_K3_MONO_K2_UG_EARLY", "0")
     == "1",
+    # Kimi-K3 mono K2: the latent gather (`load_latq`) polls this many of its
+    # passes' pairs at once, a round trip a batch instead of one a pass
+    # (ROCm/ATOM#3895's LATQ_BATCH = 2). 1, the default: a poll a pass.
+    "ATOM_K3_MONO_K2_LATQ_BATCH": lambda: int(
+        os.getenv("ATOM_K3_MONO_K2_LATQ_BATCH", "1")
+    ),
     # Kimi-K3 mono K2 at 65 .. 80 rows: a slot whose picks include latent rows
     # past the 64 in LDS runs its ug tiles mixed -- each MFMA column loads its
     # B operand from LDS or the peer buffer, where its row is -- instead of a
