@@ -874,6 +874,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # output column and all-gathered, as ROCm/ATOM#4300 does for MiniMax-M3.1.
     # Off (default): replicated, every rank reads the whole weight.
     "ATOM_K3_DSPARK_FC_TP": lambda: os.getenv("ATOM_K3_DSPARK_FC_TP", "0") == "1",
+    # Kimi-K3 DSpark GQA draft: the context K/V write of every draft layer as
+    # one k/v GEMM (the layers' rows laid end to end on first use) plus one Triton
+    # launch for k_norm + RoPE + clamp + cache write of all layers
+    # (`triton_dspark_ctx_kv.py`). Off (default): per-layer writes.
+    "ATOM_K3_DSPARK_CTX_KV_FUSED": lambda: os.getenv("ATOM_K3_DSPARK_CTX_KV_FUSED", "0")
+    == "1",
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8
