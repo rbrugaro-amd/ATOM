@@ -832,6 +832,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (`triton_dspark_ctx_kv.py`). Off (default): per-layer writes.
     "ATOM_K3_DSPARK_CTX_KV_FUSED": lambda: os.getenv("ATOM_K3_DSPARK_CTX_KV_FUSED", "0")
     == "1",
+    # Kimi-K3.1 DSpark SWA draft: read the window ring with aiter's gfx950 Gluon
+    # unified attention (backend="gluon") instead of its Triton default.
+    "ATOM_K3_DSPARK_SWA_GLUON": lambda: os.getenv("ATOM_K3_DSPARK_SWA_GLUON", "0")
+    == "1",
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8

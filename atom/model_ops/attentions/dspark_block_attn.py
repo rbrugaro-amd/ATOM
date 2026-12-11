@@ -38,6 +38,7 @@ import torch
 from aiter.ops.triton.attention import unified_attention as ua
 
 from atom.spec_decode.dspark_window_ring import fill_ring_rows, window_table_cols
+from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -236,6 +237,12 @@ class DSparkGQAWindowBlockAttention:
         window: int,
     ):
         self._ua = ua.unified_attention
+        # ATOM_K3_DSPARK_SWA_GLUON: aiter's gfx950 Gluon unified attention,
+        # which splits a decode row's window over the grid (the Triton 2D
+        # kernel walks each row's whole window in one program) and reads q in
+        # the cache's dtype; None: aiter's default (Triton, bf16 q).
+        self._backend = "gluon" if envs.ATOM_K3_DSPARK_SWA_GLUON else None
+        self._q_unit_scale = torch.ones(1, dtype=torch.float32, device=device)
         self.window = window
         self.num_kv_heads = num_kv_heads
         self.head_size = head_size
@@ -287,6 +294,18 @@ class DSparkGQAWindowBlockAttention:
         rows = q.shape[0]
         q = q.contiguous()
         out = q.new_empty(q.shape)
+        q_descale = None
+        backend = {}
+        if self._backend is not None and k_cache.dtype != q.dtype:
+            # The Gluon kernel reads q in the cache's dtype: an FP8 ring takes
+            # an FP8 query (saturated, unit scale), the draft's only change in
+            # numerics under this flag.
+            fmax = torch.finfo(k_cache.dtype).max
+            q = q.clamp(-fmax, fmax).to(k_cache.dtype)
+            q_descale = self._q_unit_scale
+            backend = {"backend": self._backend}
+        elif self._backend is not None:
+            backend = {"backend": self._backend}
         self._ua(
             q=q,
             k=k_cache,
@@ -301,8 +320,9 @@ class DSparkGQAWindowBlockAttention:
             window_size=(self.window - 1, 0),
             block_table=self._row_tables[:rows],
             softcap=0,
-            q_descale=None,
+            q_descale=q_descale,
             k_descale=k_descale,
             v_descale=v_descale,
+            **backend,
         )
         return out
