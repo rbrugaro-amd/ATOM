@@ -128,6 +128,10 @@ def test_full_attention_assigns_the_stream_to_its_indexer(has_indexer):
             "prefix": "layer",
             "alt_stream": stream,
             "has_indexer": has_indexer,
+            # ATOM_K3_DSA_INDEXER_STREAM's decode wiring sits in the same span;
+            # at DCP 1 it stays off and leaves the prefill stream alone.
+            "get_dcp_world_size": lambda: 1,
+            "envs": SimpleNamespace(ATOM_K3_DSA_INDEXER_STREAM=False),
         },
     )
     assert (

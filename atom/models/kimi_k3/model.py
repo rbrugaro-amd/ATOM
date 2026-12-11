@@ -27,6 +27,7 @@ from einops import rearrange
 from torch import nn
 
 from atom.config import Config, QuantizationConfig, get_current_atom_config
+from atom.distributed.dcp_utils import get_dcp_world_size
 from atom.distributed.tp_row_comm import (
     SITE_MOE_FRONT,
     SITE_MOE_INPUT,
@@ -1183,6 +1184,17 @@ class KimiFullAttention(nn.Module):
             # A DCP prefill's top-k exchange runs there while `self.attn`
             # projects q (`sparse_attn_indexer`).
             self.indexer.exchange_stream = alt_stream
+        # ATOM_K3_DSA_INDEXER_STREAM: a DCP decode's candidate exchange runs on
+        # the alt stream too, while the main stream runs g_proj and the MLA
+        # query/KV prologue; the layer's sparse MLA joins it.
+        self.dsa_indexer_stream = (
+            self.indexer is not None
+            and alt_stream is not None
+            and get_dcp_world_size() > 1
+            and envs.ATOM_K3_DSA_INDEXER_STREAM
+        )
+        if self.dsa_indexer_stream:
+            self.indexer.decode_exchange_stream = alt_stream
         mla_modules = MLAModules(
             q_lora_rank=self.q_lora_rank,
             kv_lora_rank=self.kv_lora_rank,
@@ -1321,6 +1333,14 @@ class KimiFullAttention(nn.Module):
         hidden_states, hidden_states_scale, q, q_scale, kv, k_rope = self._mla_inputs(
             positions, hidden_states
         )
+        if self.dsa_indexer_stream:
+            # g_proj ahead of the attention, so it runs beside the indexer's
+            # side-stream exchange rather than after the sparse MLA's join.
+            gate = self.g_proj(hidden_states, hidden_states_scale)
+            attn_out = self.attn(q, kv, k_rope, positions, q_scale=q_scale)
+            return self._gate(
+                attn_out, hidden_states, hidden_states_scale, fuse_o_quant, gate=gate
+            )
         attn_out = self.attn(q, kv, k_rope, positions, q_scale=q_scale)
         return self._gate(attn_out, hidden_states, hidden_states_scale, fuse_o_quant)
 
@@ -1330,11 +1350,13 @@ class KimiFullAttention(nn.Module):
         x: torch.Tensor,
         x_scale: torch.Tensor | None,
         fuse_o_quant: bool = True,
+        gate: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """sigmoid(g_proj(``x``)) * ``attn_out`` and its activation scale when
         ``o_proj`` runs fp8 and ``fuse_o_quant`` (else None, with the core in
-        bf16)."""
-        gate = self.g_proj(x, x_scale)
+        bf16). ``gate``: g_proj(``x``) when the caller already ran it."""
+        if gate is None:
+            gate = self.g_proj(x, x_scale)
         # BF16 output gating uses the shared fused sigmoid/mul. When o_proj
         # runs FP8, the same helper also folds in its activation quantization.
         return fused_sigmoid_mul_maybe_quant(

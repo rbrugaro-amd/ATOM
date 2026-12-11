@@ -855,6 +855,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_K3_AKR_MOE": lambda: os.getenv("ATOM_K3_AKR_MOE", "0") == "1",
     # With ATOM_K3_AKR_MOE: the widest step (rows) the chain takes, 1 .. 192.
     "ATOM_K3_AKR_MOE_MAX_M": lambda: int(os.getenv("ATOM_K3_AKR_MOE_MAX_M", "192")),
+    # Kimi-K3.1 TP8/DCP8 decode: run each DSA layer's DCP candidate exchange
+    # (index logits, top-k, score all-gather, merge, pack) on the layer's alt
+    # stream while the main stream runs the MLA query/KV prologue (q_b, W_UK,
+    # RoPE + KV write) and g_proj; sparse MLA waits for it. Off (default): one
+    # stream, as before.
+    "ATOM_K3_DSA_INDEXER_STREAM": lambda: os.getenv("ATOM_K3_DSA_INDEXER_STREAM", "0")
+    == "1",
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8
