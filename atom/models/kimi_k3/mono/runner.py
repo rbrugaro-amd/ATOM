@@ -59,6 +59,7 @@ from atom.models.kimi_k3.mono.plan import (
     kda_metadata,
     state_slots,
 )
+from atom.models.kimi_k3.mono.route_stats import RouteStats
 from atom.models.kimi_k3.mono.weights import bind_model
 from atom.mono.dsa_indexer.runner import IndexerRunner
 from atom.mono.runtime.aux_taps import AuxTaps, bind_aux_taps
@@ -142,6 +143,18 @@ class K3MonoDecodeRunner:
         self.kernels = StepKernels(
             self.plan.kernels, group, "Kimi-K3 mono", COMPILED_CODE
         )
+        # distinct experts a step routes to (diagnostic, rank 0 only)
+        self.route_stats = None
+        if envs.ATOM_K3_MONO_ROUTE_STATS and self.rank == 0:
+            # every n-th K2 layer only (ATOM_K3_MONO_ROUTE_STATS_EVERY): a
+            # sample costs a few tiny kernels a step
+            k2_ids = [p.layer_id for p in self.plans if p.mono or p.ffn_only]
+            every = max(1, envs.ATOM_K3_MONO_ROUTE_STATS_EVERY)
+            self.route_stats = RouteStats(
+                envs.ATOM_K3_MONO_ROUTE_STATS, k2_ids[::every],
+                self.max_rows, self.device,
+            )  # fmt: skip
+            self.route_stats.start()
         # the DSA indexers hooked last, once every rank holds a whole runner
         # (K3's layers run eagerly here: no trace before the hook)
         if self.ix is not None:
@@ -408,6 +421,8 @@ class K3MonoDecodeRunner:
                     metadata,
                 )  # fmt: skip
         hidden, _ = self.inner.output_attn_res(prefix, blocks, add, add2)
+        if self.route_stats is not None:
+            self.route_stats.end_step(rows)
         self._raise_on_given_up_waits(rows)
         return hidden
 
@@ -591,7 +606,8 @@ class K3MonoDecodeRunner:
     def _k2(self, launchers, step, plan, core, prefix, blocks) -> torch.Tensor:
         """K2 of the layer's build for ``step`` -> the layer's FFN output."""
         w = plan.moe
-        launcher = launchers[self.plan.k2_keys(step[0])[plan.layer_id]]
+        key = self.plan.k2_keys(step[0])[plan.layer_id]
+        launcher = launchers[key]
         out = torch.empty_like(prefix)
         p = torch.Tensor.data_ptr
         args = k2.ABI.pack({
@@ -616,4 +632,9 @@ class K3MonoDecodeRunner:
             "diag": self._diag_ptr(), "tl": 0,
         })  # fmt: skip
         _run_compiled(launcher, *args, torch.cuda.current_stream())
+        if self.route_stats is not None and self.route_stats.samples(plan.layer_id):
+            self.route_stats.record(
+                plan.layer_id, step[0], self.scratch,
+                k2.scratch_layout(key)["route"][0],
+            )  # fmt: skip
         return out

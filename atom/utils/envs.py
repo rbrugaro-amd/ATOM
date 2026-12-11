@@ -798,6 +798,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the latent of rows 64 .. from the peer buffer, not LDS. 80 is 16 DSpark
     # verifies of 5 tokens. Read once, when the config module is imported.
     "ATOM_K3_MONO_MAX_ROWS": lambda: int(os.getenv("ATOM_K3_MONO_MAX_ROWS", "64")),
+    # Kimi-K3 mono diagnostic: a JSON path. Set, rank 0 sums the distinct
+    # routed experts each K2 launch touches per (step width, layer) on the
+    # device (`kimi_k3/mono/route_stats.py`: a few tensor ops after each K2,
+    # captured with it) and writes them there every 10 s once `<path>.go`
+    # exists (create it after graph capture). Costs step time: not for
+    # timing runs. Unset (default): nothing recorded.
+    "ATOM_K3_MONO_ROUTE_STATS": lambda: os.getenv("ATOM_K3_MONO_ROUTE_STATS", ""),
+    # With ATOM_K3_MONO_ROUTE_STATS: record every n-th K2 layer only (1, the
+    # default: all of them), so the diagnostic costs a handful of tiny kernels
+    # a step instead of ~3 a layer.
+    "ATOM_K3_MONO_ROUTE_STATS_EVERY": lambda: int(
+        os.getenv("ATOM_K3_MONO_ROUTE_STATS_EVERY", "1")
+    ),
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8
