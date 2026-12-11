@@ -846,6 +846,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Fused decode for measured model/deployment/step geometries. Unsupported
     # configurations and forwards keep the production path. 0 disables it.
     "ATOM_MONO_ENABLE": lambda: os.getenv("ATOM_MONO_ENABLE", "1") == "1",
+    # Kimi-K3.1 TP8 latent-MoE decode on the amd_kernels chain
+    # (`kimi_k3/akr_moe.py`, vLLM's "kdamoe" MoE layer): fused router + top-16 +
+    # sort, latent down projection + MXFP4 quant, one routed-experts kernel with
+    # the shared experts on the alt stream, latent all-reduce + RMSNorm +
+    # up-projection shard, one final all-reduce. Needs `amd_kernels` importable
+    # (Inferact/amd-kernels) and FlyDSL >= 0.5.5. Off (default): production MoE.
+    "ATOM_K3_AKR_MOE": lambda: os.getenv("ATOM_K3_AKR_MOE", "0") == "1",
+    # With ATOM_K3_AKR_MOE: the widest step (rows) the chain takes, 1 .. 192.
+    "ATOM_K3_AKR_MOE_MAX_M": lambda: int(os.getenv("ATOM_K3_AKR_MOE_MAX_M", "192")),
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8
