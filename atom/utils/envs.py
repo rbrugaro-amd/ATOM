@@ -814,6 +814,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # stream, as before.
     "ATOM_K3_DSA_INDEXER_STREAM": lambda: os.getenv("ATOM_K3_DSA_INDEXER_STREAM", "0")
     == "1",
+    # Kimi-K3.1 TP8/DCP8 decode: a DSA layer's W_UV up-projection, DCP LSE
+    # combine and sigmoid output gate in one amd_kernels launch
+    # (`dcp8_lse_combine_vup_mla_h12_kv512`, `kimi_k3/dsa_combine.py`), as
+    # vLLM runs it. Needs `amd_kernels` importable and project-before-merge.
+    # Off (default): W_UV BMM + mailbox combine + fused gate/quant.
+    "ATOM_K3_DSA_FUSED_COMBINE": lambda: os.getenv("ATOM_K3_DSA_FUSED_COMBINE", "0")
+    == "1",
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8

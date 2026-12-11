@@ -81,6 +81,7 @@ from atom.model_ops.dcp_ops import (
     dcp_gather_sparse_prefill_kv,
 )
 from atom.model_ops.indexer.schedule import skips_index_topk
+from atom.model_ops.kimi_k3 import dsa_combine
 from atom.model_ops.layernorm import RMSNorm
 from atom.model_ops.linear import use_triton_gemm
 from atom.model_ops.mla_fused.q_out_writer import select_decode_q_writer
@@ -1141,6 +1142,27 @@ class MLAAttention(nn.Module):
         # builds the same MLA layers in the same order, as for the weights.
         if self.dcp_world_size > 1 and self.dcp_comm_backend == "mailbox":
             self._prepare_dcp_mailbox()
+        # ATOM_K3_DSA_FUSED_COMBINE: a sparse DCP8 layer's decode tail (W_UV,
+        # LSE combine, output gate) in one amd_kernels launch. The communicator
+        # is a collective, built here while every rank builds the same layer.
+        self.dsa_fused_combine = False
+        self.W_UV_akr = None
+        self._out_gate = None
+        if (
+            self.dcp_world_size > 1
+            and self.is_sparse_mla
+            and self.pbm_enabled
+            and dsa_combine.enabled()
+        ):
+            from atom.model_ops.dcp_ops import dcp_mailbox_max_tokens
+
+            self.dsa_fused_combine = dsa_combine.prepare(
+                self.dcp_group,
+                self.num_heads * self.dcp_world_size,
+                self.v_head_dim,
+                self.kv_lora_rank,
+                dcp_mailbox_max_tokens(get_current_atom_config()),
+            )
 
         # Row view of q_proj used by prefill; see _local_q_proj. Initialized here
         # rather than in process_weights_after_loading so it exists no matter
@@ -1606,6 +1628,10 @@ class MLAAttention(nn.Module):
                 # PBM projects the head-gathered output, i.e. before the merge
                 # would have cut it back to this rank's heads -- so W_V must too.
                 W_V_dcp = self.dcp_group.all_gather(W_V.contiguous(), dim=0)
+                if self.dsa_fused_combine:
+                    # [heads, v_head, kv_lora], DCP-rank-major: the layout the
+                    # fused combine reads (`prepare_w_uv`'s output), in bf16.
+                    self.W_UV_akr = W_V_dcp.to(torch.bfloat16).contiguous()
                 if absorb_bf16:
                     self.W_V_dcp, self.W_V_dcp_scale = W_V_dcp.contiguous(), None
                 else:
@@ -1779,6 +1805,15 @@ class MLAAttention(nn.Module):
         the merge, so o_proj then takes an already-projected tensor. Without it
         the merge carries the latent and ``_v_up_proj_and_o_proj`` does both.
         """
+        if decode and self.W_UV_akr is not None and not merge_in_fp32:
+            fused = dsa_combine.combine(
+                o, lse, self.W_UV_akr, owned_counts, self._out_gate
+            )
+            if fused is not None:
+                # The gate, when the caller passed one, is applied (forward_impl
+                # must not apply it again).
+                self._out_gate = None
+                return self.o_proj(fused.reshape(-1, self.num_heads * self.v_head_dim))
         if self.pbm_enabled:
             o = self._v_up_proj(
                 o, self.W_V_dcp, self.W_V_dcp_scale, num_heads=o.shape[1]
@@ -4035,8 +4070,13 @@ class MLAAttention(nn.Module):
         positions: torch.Tensor = None,
         q_scale: torch.Tensor | None = None,
         output: torch.Tensor = None,
+        out_gate: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
+        if out_gate is not None:
+            return self.forward_gated(
+                query, k_nope, k_rope, positions, q_scale, out_gate
+            )
         return self.forward_impl(
             q=query,
             k_nope=k_nope,
@@ -4044,6 +4084,23 @@ class MLAAttention(nn.Module):
             positions=positions,
             q_scale=q_scale,
         )
+
+    def forward_gated(self, q, k_nope, k_rope, positions, q_scale, out_gate):
+        """``sigmoid(out_gate) * forward_impl(...)`` (the DSA output gate, o_proj's
+        input), the gate folded into the fused decode combine where that runs
+        (ATOM_K3_DSA_FUSED_COMBINE) and applied here otherwise."""
+        self._out_gate = out_gate
+        try:
+            output = self.forward_impl(
+                q=q, k_nope=k_nope, k_rope=k_rope, positions=positions, q_scale=q_scale
+            )
+        finally:
+            gate, self._out_gate = self._out_gate, None
+        if gate is None or get_forward_context().context.is_dummy_run:
+            return output
+        from atom.model_ops.triton_fused_sigmoid_mul_quant import sigmoid_mul
+
+        return sigmoid_mul(output, gate)
 
 
 @triton.jit(do_not_specialize=["OUT_NUMEL", "TOKEN_ROWS", "KV_INDICES_NUMEL"])
