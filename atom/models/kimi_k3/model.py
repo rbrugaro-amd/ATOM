@@ -79,7 +79,7 @@ from atom.models.deepseek_v2 import (
     Indexer,
     indexer_projection_fusable,
 )
-from atom.models.kimi_k3 import akr_moe
+from atom.models.kimi_k3 import akr_attnres, akr_moe
 from atom.models.kimi_k3.mono.plan import kda_metadata as step_kda_metadata
 from atom.models.utils import (
     IntermediateTensors,
@@ -2815,6 +2815,18 @@ class KimiDecoderLayer(nn.Module):
         """
         moe = self.block_sparse_moe
         if not moe.takes_row_tail(attn_partial.shape[0]):
+            # ATOM_K3_AKR_ATTNRES_AR: the all-reduce, the MLP-site AttnRes and
+            # post_attention_layernorm in one amd_kernels launch
+            fusion = akr_attnres.site_fusion(self)
+            fused = (
+                None
+                if fusion is None
+                else fusion(attn_partial, prefix_sum, block_residual)
+            )
+            if fused is not None:
+                hidden_states, prefix_sum = fused
+                hidden_states, shared = self._ffn(hidden_states)
+                return prefix_sum, hidden_states, shared
             attn_out = tensor_model_parallel_all_reduce(attn_partial)
             return self._mlp(attn_out, prefix_sum, block_residual)
         rows = TpRowShard(
