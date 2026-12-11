@@ -508,18 +508,113 @@ class KimiK3DSparkGQA(DSparkDraftModel):
 
         return AuxCaptureSpec(layer_ids, hidden_size, extract)
 
+    # ATOM_K3_DSPARK_CTX_KV_FUSED: the layers' k/v rows laid end to end and
+    # their k_norm weights (built on the first eager context write, after every
+    # weight's own post-load processing), False where the layers differ; and
+    # the bound pool's one-launch plan.
+    _ctx_kv_w = None
+    _ctx_knorm_w = None
+    _ctx_kv_plan = None
+
+    def _ctx_kv_weights(self) -> bool:
+        """Lay every layer's k and v rows of its fused QKV weight end to end
+        (one context K/V GEMM for all layers, ~18 MB a rank at TP8) and stack
+        the k_norm weights, once; False where the layers are not alike."""
+        if self._ctx_kv_w is not None:
+            return self._ctx_kv_w is not False
+        if torch.cuda.is_current_stream_capturing():
+            return False  # built eagerly only, outside any graph's private pool
+        attns = [layer.self_attn for layer in self.layers]
+        a0 = attns[0]
+        alike = all(
+            a.num_kv_heads == a0.num_kv_heads
+            and a.head_dim == a0.head_dim
+            and a.k_norm.eps == a0.k_norm.eps
+            and a.qkv_proj.weight.dtype == torch.bfloat16
+            for a in attns
+        )
+        if not alike:
+            logger.info("Kimi-K3 DSpark context K/V write: per layer (layers differ)")
+            self._ctx_kv_w = False
+            return False
+        with torch.no_grad():
+            self._ctx_kv_w = torch.cat(
+                [a.qkv_proj.weight[a.q_size :] for a in attns], dim=0
+            ).contiguous()
+            self._ctx_knorm_w = torch.stack(
+                [a.k_norm.weight.detach().float() for a in attns]
+            ).contiguous()
+        return True
+
+    def _fused_ctx_plan(self):
+        """The one-launch plan for the bound pool (host integers; rebuilt when
+        the pool is rebound), or None: the per-layer writes serve."""
+        from atom.model_ops.triton_dspark_ctx_kv import ctx_kv_plan
+
+        attns = [layer.self_attn for layer in self.layers]
+        a0 = attns[0]
+        if not a0.kv.bound:
+            return None
+        key = a0.kv.k_cache.data_ptr()
+        if self._ctx_kv_plan is not None and self._ctx_kv_plan[0] == key:
+            return self._ctx_kv_plan[1]
+        plan = None
+        if isinstance(a0.kv.k_scale, torch.Tensor) and all(
+            a.kv.k_scale is a0.kv.k_scale and a.kv.v_scale is a0.kv.v_scale
+            for a in attns
+        ):
+            plan = ctx_kv_plan([(a.kv.k_cache, a.kv.v_cache) for a in attns])
+        logger.info(
+            "Kimi-K3 DSpark context K/V write: %s",
+            "one launch for all layers" if plan is not None else "per layer",
+        )
+        self._ctx_kv_plan = (key, plan)
+        return plan
+
+    def _write_context_fused(self, taps, positions, slot_mapping) -> bool:
+        """One K/V GEMM for every layer, then every layer's k_norm, RoPE and
+        cache write in one launch (`triton_ctx_kv_norm_rope_cache`)."""
+        if not envs.ATOM_K3_DSPARK_CTX_KV_FUSED or slot_mapping is None:
+            return False
+        if get_forward_context().context.is_dummy_run:
+            return False  # the base skips the write before the pool binds
+        if not self._ctx_kv_weights():
+            return False
+        plan = self._fused_ctx_plan()
+        if plan is None:
+            return False
+        from atom.model_ops.triton_dspark_ctx_kv import triton_ctx_kv_norm_rope_cache
+
+        a0 = self.layers[0].self_attn
+        kv = tgemm.mm(self.project_context(taps), self._ctx_kv_w, None)
+        rope = a0.rotary_emb
+        half = a0.head_dim // 2
+        triton_ctx_kv_norm_rope_cache(
+            kv,
+            positions,
+            slot_mapping,
+            self._ctx_knorm_w,
+            rope.cos_cache.view(rope.cos_cache.shape[0], -1)[:, :half],
+            rope.sin_cache.view(rope.sin_cache.shape[0], -1)[:, :half],
+            a0.k_norm.eps,
+            a0.kv.k_scale,
+            a0.kv.v_scale,
+            plan,
+        )
+        return True
+
     def write_context_kv(
         self, taps, positions, slot_mapping=None, pcp_num_tokens=None
     ) -> None:
         # Verify rows reach `mtp_k` past the request's last token, so past the
         # rope cache near `max_model_len` (`_check_rope_covers`). Out of place:
         # `positions` is the target's.
-        super().write_context_kv(
-            taps,
-            positions.clamp(max=self._rope_max_row),
-            slot_mapping,
-            pcp_num_tokens,
-        )
+        positions = positions.clamp(max=self._rope_max_row)
+        if pcp_num_tokens is None and self._write_context_fused(
+            taps, positions, slot_mapping
+        ):
+            return
+        super().write_context_kv(taps, positions, slot_mapping, pcp_num_tokens)
 
     # -- DSparkDraftModel contract ----------------------------------------
 
