@@ -54,6 +54,9 @@ CASES = [
     (80, {"early_bufs": 3}),
     (40, {"early_bufs": 3}),
     (20, {"early_bufs": 3}),
+    (80, {"up_wide": True}),
+    (65, {"up_wide": True}),
+    (60, {"up_wide": True}),  # four groups: the same build
 ]
 
 

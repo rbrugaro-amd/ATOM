@@ -75,6 +75,7 @@ from atom.mono.device.ops import (
     bf_lo,
     block_excl_scan,
     butterfly,
+    close_dma_group,
     hw_exp2,
     hw_rcp,
     hw_rsq,
@@ -1692,13 +1693,83 @@ def run_up(c, bid):
     groups side by side, on CTAs that wait for the latent norm anyway; a
     fifth group (65 .. 80 rows) after the first on CTAs 0 .., whose up waits
     on nothing a later group's produces."""
+    wide = c.get("up_wide", False)
     for g in range_constexpr(groups(c["S"])):
         span = g % UP_SPANS
-        if (bid >= UP_TASKS * span) & (bid < UP_TASKS * (span + 1)):
-            if const_expr(g >= UP_SPANS):
-                gpu.barrier()  # the earlier group's LDS readers done
-            hs = ln_halves_of(c["S"], g)
-            stage_up(group_view(c, g), bid - UP_TASKS * span, hs)
+        if const_expr(wide and g >= UP_SPANS):
+            # ``up_wide``: the fifth group on the last 28 CTAs, two tasks each
+            # (``stage_up2``), beside the first four groups' ups, not after
+            # the first's on CTAs 0 ..
+            if bid >= BLOCKS - UP_TASKS // 2:
+                m = bid - (BLOCKS - UP_TASKS // 2)
+                stage_up2(group_view(c, g), 2 * m, ln_halves_of(c["S"], g))
+        else:
+            if (bid >= UP_TASKS * span) & (bid < UP_TASKS * (span + 1)):
+                if const_expr(g >= UP_SPANS):
+                    gpu.barrier()  # the earlier group's LDS readers done
+                hs = ln_halves_of(c["S"], g)
+                stage_up(group_view(c, g), bid - UP_TASKS * span, hs)
+
+
+@traced
+def stage_up2(c, j0, hs):
+    """``stage_up``'s tasks j0 and j0 + 1 on one CTA (``up_wide``): the
+    group's LN rows staged once, then
+    each task's GEMV and epilogue as ``stage_up`` does it alone -- the same
+    sums, the same pushes. The second task's weights are issued once the
+    first's MFMAs have taken theirs (one task's registers live, as
+    ``stage_up``: both at once spilled), under the first's epilogue."""
+    s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
+    w_up = c["args"]["w_up"]
+    ops = gemv.loads(lane, wave, w_up, j0 * ROWS, LAT, paired=True)
+    if tid < LN_TASKS * len(hs):
+        c["poll"]([(c["lnrdy"], hs[0] * LN_TASKS + tid, 1)])
+    if tid < 2:
+        c["poll"]([(c["shrdy"], j0 + tid, 1)])
+    gpu.barrier()
+    lrow = LAT + gemv.LDS_PAD
+    gemv.dev_rows_to_lds(tid, c["ln"], LAT, s, c["xl"], lrow)
+    acc = gemv.mfmas(lane, wave, c["xl"], lrow, LAT, s, ops)
+    # the second task's weights only once the first's MFMAs took theirs (one
+    # task's registers, as ``stage_up``), in flight under the first's epilogue
+    close_dma_group()
+    ops = gemv.loads(lane, wave, w_up, (j0 + 1) * ROWS, LAT, paired=True)
+    fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
+    gpu.barrier()
+    up_epilogue(c, j0)
+    gpu.barrier()
+    acc = gemv.mfmas(lane, wave, c["xl"], lrow, LAT, s, ops)
+    fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
+    gpu.barrier()
+    up_epilogue(c, j0 + 1)
+    gpu.barrier()
+
+
+def up_epilogue(c, j):
+    """``stage_up``'s epilogue for task j from the accumulators in ``red``:
+    + SHP -> bf16 -> ``final_owner``."""
+    s, tid, red = c["S"], c["tid"], c["red"]
+    up_rows(c, j, s, tid, red)
+
+
+@traced
+def up_rows(c, j, s, tid, red):
+    if tid < (ROWS // 2) * s:
+        here = pin_v(tid)
+        rp = here % (ROWS // 2)
+        tt = here // (ROWS // 2)
+        w = fx.Int32(
+            bo.buffer_load(
+                rsrc(c["shp"]),
+                (tt * UP_N + j * ROWS + 2 * rp) // 2,
+                vec_width=1,
+                dtype=T.i32,
+                cache_modifier=CM_DEV,
+            )
+        )
+        v0 = bf16_round(bf_lo(w) + row_sum(red, 2 * rp, tt))
+        v1 = bf16_round(bf_hi(w) + row_sum(red, 2 * rp + 1, tt))
+        final_owner(c, tt, j * ROWS + 2 * rp, v0, v1)
 
 
 @traced

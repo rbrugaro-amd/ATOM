@@ -130,6 +130,10 @@ class K2Build:
     # ``xl`` holds), so all but one units' LDS DMA copies are in flight under a
     # unit's MFMAs (``k2b.early_units``); 2: one copy ahead, as before
     early_bufs: int = field(default=2, metadata={"sym": "eb", "sym_omit": 2})
+    # ``up_wide`` (65 .. 80 rows): the fifth token group's up on the last 28
+    # CTAs, two tasks each, beside the other groups' (``k2b.stage_up2``),
+    # instead of after the first group's on CTAs 0 ..
+    up_wide: bool = field(default=False, metadata={"sym": "uw", "sym_omit": False})
 
 
 ABI = KernelAbi(
@@ -445,6 +449,7 @@ def build(key: K2Build):
             "latq_batch": key.latq_batch,
             "mixed_tile": key.mixed_tile,
             "early_bufs": key.early_bufs,
+            "up_wide": key.up_wide,
             "xl_words": xl_words,
             "eps": key.eps,
             "out_eps": key.out_eps,

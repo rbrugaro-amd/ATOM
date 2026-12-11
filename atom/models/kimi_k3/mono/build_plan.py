@@ -27,6 +27,7 @@ def k2_options() -> dict:
         "latq_batch": envs.ATOM_K3_MONO_K2_LATQ_BATCH,
         "mixed_tile": envs.ATOM_K3_MONO_K2_MIXED_TILE,
         "early_bufs": envs.ATOM_K3_MONO_K2_EARLY_BUFS,
+        "up_wide": envs.ATOM_K3_MONO_K2_UP_WIDE,
     }
 
 

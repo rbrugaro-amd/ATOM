@@ -845,6 +845,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_K3_MONO_K2_EARLY_BUFS": lambda: int(
         os.getenv("ATOM_K3_MONO_K2_EARLY_BUFS", "2")
     ),
+    # Kimi-K3 mono K2 at 65 .. 80 rows: the fifth token group's latent
+    # up-projection runs on the last 28 CTAs, two tasks each (one LN staging),
+    # beside the first four groups' instead of after the first group's on CTAs
+    # 0 .. 55. Same sums: bit-identical. Default off.
+    "ATOM_K3_MONO_K2_UP_WIDE": lambda: os.getenv("ATOM_K3_MONO_K2_UP_WIDE", "0") == "1",
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8
