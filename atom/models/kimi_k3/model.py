@@ -1225,6 +1225,12 @@ class KimiFullAttention(nn.Module):
         # ATOM's own graphs only, a plugin's host records its own way.
         if not is_plugin_mode():
             self.attn.impl.split_prefill_recording = True
+        # ATOM_K3_DSA_FUSED_COMBINE: the attention takes the output gate and
+        # applies it in its fused decode combine (the impl decided at build
+        # whether the kernel is there).
+        self.gate_in_attn = not is_plugin_mode() and bool(
+            getattr(self.attn.impl, "dsa_fused_combine", False)
+        )
 
         qknorm_type, qknorm_dtype = effective_layer_quant(
             quant_config, f"{prefix}.q_b_proj"
@@ -1333,6 +1339,12 @@ class KimiFullAttention(nn.Module):
         hidden_states, hidden_states_scale, q, q_scale, kv, k_rope = self._mla_inputs(
             positions, hidden_states
         )
+        if self.gate_in_attn:
+            # The attention gates its own output (fused into the decode combine,
+            # applied there otherwise); o_proj quantizes its bf16 input itself.
+            gate = self.g_proj(hidden_states, hidden_states_scale)
+            attn_out = self.attn(q, kv, k_rope, positions, q_scale=q_scale, qkv=gate)
+            return attn_out, None
         if self.dsa_indexer_stream:
             # g_proj ahead of the attention, so it runs beside the indexer's
             # side-stream exchange rather than after the sparse MLA's join.

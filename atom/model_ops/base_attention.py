@@ -1178,7 +1178,15 @@ def unified_attention_with_output_base(
         atom_config = get_current_atom_config()
         impl = atom_config.compilation_config.static_forward_context[layer_name].impl
         if isinstance(impl, MLAAttention) and impl.records_prefill_split():
-            return impl.forward_prefill_split(q, q_scale, k, v, positions, layer_name)
+            out = impl.forward_prefill_split(q, q_scale, k, v, positions, layer_name)
+            if qkv is not None:
+                # An MLA layer's `qkv` is its output gate (`MLAAttention.forward`).
+                from atom.model_ops.triton_fused_sigmoid_mul_quant import (
+                    sigmoid_mul,
+                )
+
+                out = sigmoid_mul(out, qkv)
+            return out
     return _attention_region(q, q_scale, k, v, positions, layer_name, use_mla, qkv)
 
 
@@ -1195,12 +1203,16 @@ def _attention(
     atom_config = get_current_atom_config()
     self = atom_config.compilation_config.static_forward_context[layer_name]
     if use_mla:
+        # An MLA layer's `qkv` is its pre-sigmoid output gate, when the model
+        # hands it in (Kimi-K3 under ATOM_K3_DSA_FUSED_COMBINE): the output
+        # comes back gated.
         return self.impl.forward(
             query=q,
             k_nope=k,
             k_rope=v,
             positions=positions,
             q_scale=q_scale,
+            **({} if qkv is None else {"out_gate": qkv}),
         )
     elif getattr(self, "sp_columns", None) is not None:
         # Ulysses: trade this rank's token chunk for its head slice around the
