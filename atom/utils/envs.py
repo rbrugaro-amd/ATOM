@@ -818,6 +818,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_K3_MONO_K2_PEER_BATCH": lambda: int(
         os.getenv("ATOM_K3_MONO_K2_PEER_BATCH", "0")
     ),
+    # Kimi-K3 mono K2 at 65 .. 80 rows: a slot whose picks include latent rows
+    # past the 64 in LDS runs its ug tiles mixed -- each MFMA column loads its
+    # B operand from LDS or the peer buffer, where its row is -- instead of a
+    # second tile pass for the peer rows (MFMAs + epilogue again). With
+    # ATOM_K3_MONO_K2_PEER_BATCH for the peer loads' depth (4 measured best).
+    # Bit-identical. Default off.
+    "ATOM_K3_MONO_K2_MIXED_TILE": lambda: os.getenv("ATOM_K3_MONO_K2_MIXED_TILE", "0")
+    == "1",
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8

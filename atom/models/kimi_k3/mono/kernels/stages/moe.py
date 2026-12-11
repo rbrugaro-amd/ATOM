@@ -952,18 +952,38 @@ def stage_ug(c, task, ops):
         # the slot's picks of rows held in LDS, then of the rest: a slot's
         # picks are in token order, so the first ``lo`` are the LDS rows'
         lo = lds_picks(c, first, count, lq)
-        j0 = fx.Int32(0)
-        while j0 < lo:
-            ug_tile(c, task, ops, first + j0, lo - j0)
-            j0 = j0 + TG
-        j1 = lo
-        while j1 < count:
-            ug_tile(c, task, ops, first + j1, count - j1, peer=True)
-            j1 = j1 + TG
+        if const_expr(c.get("mixed_tile", False)):
+            # a slot with any pick past the LDS rows: its tiles mixed (each
+            # column from where its row is), as many as its picks need; the
+            # rest's tiles from LDS alone. One of the two loops runs
+            nl = (lo == count).select(count, fx.Int32(0))
+            nm = count - nl
+            j0 = fx.Int32(0)
+            while j0 < nl:
+                ug_tile(c, task, ops, first + j0, nl - j0)
+                j0 = j0 + TG
+            j1 = fx.Int32(0)
+            while j1 < nm:
+                ug_tile(c, task, ops, first + j1, nm - j1, mixed=True)
+                j1 = j1 + TG
+        else:
+            j0 = fx.Int32(0)
+            while j0 < lo:
+                ug_tile(c, task, ops, first + j0, lo - j0)
+                j0 = j0 + TG
+            j1 = lo
+            while j1 < count:
+                ug_tile(c, task, ops, first + j1, count - j1, peer=True)
+                j1 = j1 + TG
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
     if c["tid"] == 0:
         c["put"](c["ugf"], task, 1)
+
+
+# a dead lane's peer-load word index: past any resource's bound
+# a dead lane's peer-load word index: past any resource's bound
+OOB_WORD = 0x3FFFFFF0
 
 
 def lds_picks(c, first, count, lq):
@@ -982,21 +1002,32 @@ def lds_picks(c, first, count, lq):
     return uniform(n0 + n1)
 
 
-def latq_peer_words(c, t, st, kb):
+def latq_peer_words(c, t, st, kb, live=None):
     """Token t's latent words 16 st + 4 kb .. + 3 (an MFMA B operand) from this
     rank's LATQ peer region, where every rank's ``latent_out`` put them: two
     16-byte loads of two (word, tag) pairs, at the region's scope. Every word
     was polled landed by this CTA's ``load_latq`` (past its barrier), and no
     rank can put the next layer's latent before this one's down stage has
     waited for every ug flag, so the words are this launch's and are loaded
-    once, not polled."""
+    once, not polled. ``live`` (traced, a lane's): a dead lane's loads are
+    out of the resource's bounds -- no memory access, zero words."""
     lat = c["peer"]["latq_own"]
     w0 = t * (LAT // 8) + st * 16 + kb * 4
+    if const_expr(live is None):
+        r = rsrc(lat.base)
+    else:
+        r = rsrc(lat.base, lat.limit(c["S"] * (LAT // 8) * PAIR_BYTES))
+
+    def at(h):
+        if const_expr(live is None):
+            return lat.at((w0 + 2 * h) * 2)
+        return live.select(lat.at((w0 + 2 * h) * 2), fx.Int32(OOB_WORD))
+
     halves = [
         fx.Vector(
             bo.buffer_load(
-                rsrc(lat.base),
-                lat.at((w0 + 2 * h) * 2),
+                r,
+                at(h),
                 vec_width=4,
                 dtype=T.i32,
                 cache_modifier=lat.cache_modifier,
@@ -1009,28 +1040,42 @@ def latq_peer_words(c, t, st, kb):
     )
 
 
-def ug_b_operand(c, i, st, t, kb, ahead, depth, peer):
+def ug_b_operand(c, i, st, t, tl, kb, far, ahead, depth, peer, mixed):
     """``ug_tile``'s B operand of K step ``st`` (the i-th of the wave's) for
-    this lane's pick of token t: from LDS, or the peer buffer (``peer``;
-    loaded ahead, ``ahead[i]``, at a ``peer_batch`` depth)."""
+    this lane's pick of token t: from LDS, the peer buffer (``peer``; loaded
+    ahead, ``ahead[i]``, at a depth), or per lane from where its row is
+    (``mixed``: LDS row ``tl`` unless ``far``)."""
+
+    def lds(row):
+        return fx.Vector(
+            fx.ptr_load(
+                c["latq"] + (row * (LAT // 8) + st * 16 + kb * 4),
+                result_type=fx.Vector.make_type(4, fx.Int32),
+            )
+        )
+
+    if mixed:
+        lw = lds(tl)
+        pw = ahead[i] if depth > 0 else latq_peer_words(c, t, st, kb, far)
+        return fx.Vector.from_elements(
+            [far.select(pw[d], lw[d]) for d in range(4)], fx.Int32
+        )
     if depth > 0:
         return ahead[i]
     if peer:
         return latq_peer_words(c, t, st, kb)
-    return fx.Vector(
-        fx.ptr_load(
-            c["latq"] + (t * (LAT // 8) + st * 16 + kb * 4),
-            result_type=fx.Vector.make_type(4, fx.Int32),
-        )
-    )
+    return lds(t)
 
 
 @traced
-def ug_tile(c, task, ops, first, count, peer=False):
+def ug_tile(c, task, ops, first, count, peer=False, mixed=False):
     """``stage_ug``'s pass over the picks at first .. first + min(count, 16)
     (pick order, ``load_route``): a pick an MFMA column, its token's latent row
     from LDS (``peer``: from the peer buffer, ``latq_peer_words``, for rows
-    past ``LDS_LATENT_ROWS``); the epilogue writes each pick's INTER row."""
+    past ``LDS_LATENT_ROWS``; ``mixed``: each column from where its row is,
+    a lane past the LDS rows from the peer buffer, the others from LDS); the
+    epilogue writes each pick's INTER row. A column's sums are its own, so
+    which tile a pick lands in leaves its bits alone."""
     tid, lane, wave, red = c["tid"], c["lane"], c["wave"], c["red"]
     rt = c["rt"]
     g = task % UG_GROUPS
@@ -1044,20 +1089,26 @@ def ug_tile(c, task, ops, first, count, peer=False):
     t = fx.ptr_load(rt["order"] + first + fx.min(lane % 16, cnt - 1)) // TOPK
     kb = lane // 16
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
+    lq = lds_latent_rows(c["S"])
+    # Python choices, not traced ``if``s: a name an ``if``'s branches bind is
+    # not seen past it. ``mixed``: whether this lane's row is in the peer
+    # buffer, and its LDS row (clamped; unused where it is not)
+    far = (t >= fx.Int32(lq)) if mixed else None
+    tl = fx.min(t, fx.Int32(lq - 1)) if mixed else t
     # ``peer_batch`` (D): the peer loads of K steps i .. i + D - 1 in flight
     # while step i multiplies, so the tile waits about ceil(steps / D) round
     # trips, not one a step; the same words in the same MFMA order
-    depth = min(c.get("peer_batch", 0), len(steps)) if peer else 0
-    ahead = [latq_peer_words(c, t, steps[j], kb) for j in range(depth)]
+    depth = min(c.get("peer_batch", 0), len(steps)) if (peer or mixed) else 0
+    ahead = [latq_peer_words(c, t, steps[j], kb, far) for j in range(depth)]
     for i in range_constexpr(len(steps)):
         st = steps[i]
-        bw = ug_b_operand(c, i, st, t, kb, ahead, depth, peer)
+        bw = ug_b_operand(c, i, st, t, tl, kb, far, ahead, depth, peer, mixed)
         sb = (fx.ptr_load(c["latsc"] + (t * (LAT // 128) + st)) >> (kb * 8)) & 0xFF
         # the code's byte (st % 2) 2 + rg % 2 of the word; rg % 2 is the wave's
         sa = (sw[i // 2] >> ((st % 2) * 16 + (rg % 2) * 8)) & 0xFF
         acc = mfma_scaled(av[i], bw, acc, sa, sb, FP4, FP4, 0, 0)
         if const_expr(depth > 0 and i + depth < len(steps)):
-            ahead.append(latq_peer_words(c, t, steps[i + depth], kb))
+            ahead.append(latq_peer_words(c, t, steps[i + depth], kb, far))
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
     # thread (pick column, intermediate column): g / u summed over the K

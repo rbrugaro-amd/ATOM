@@ -23,6 +23,7 @@ def k2_options() -> dict:
     alike from its environment."""
     return {
         "peer_batch": envs.ATOM_K3_MONO_K2_PEER_BATCH,
+        "mixed_tile": envs.ATOM_K3_MONO_K2_MIXED_TILE,
     }
 
 

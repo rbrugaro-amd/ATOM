@@ -42,6 +42,8 @@ CASES = [
     (80, {"peer_batch": 4}),
     (65, {"peer_batch": 14}),
     (60, {"peer_batch": 14}),  # no peer tiles: the same code
+    (80, {"mixed_tile": True}),
+    (80, {"mixed_tile": True, "peer_batch": 4}),
 ]
 
 

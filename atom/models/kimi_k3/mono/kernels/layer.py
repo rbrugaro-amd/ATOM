@@ -113,6 +113,11 @@ class K2Build:
     # flight ahead of their MFMAs, instead of one load a step
     # (``moe.ug_tile``); 0: one at a time
     peer_batch: int = field(default=0, metadata={"sym": "pb", "sym_omit": 0})
+    # ``mixed_tile`` (65 .. 80 rows): a slot's picks of LDS rows and of rows
+    # past them share its ug tiles, each MFMA column loading its B operand from
+    # where its row is (``k2b.ug_tile``), instead of a second tile pass (MFMAs
+    # and epilogue) for the peer-buffer rows; ``peer_batch`` sets its loads' depth
+    mixed_tile: bool = field(default=False, metadata={"sym": "mt", "sym_omit": False})
 
 
 ABI = KernelAbi(
@@ -425,6 +430,7 @@ def build(key: K2Build):
             "debug": False,
             "w8": key.w8,
             "peer_batch": key.peer_batch,
+            "mixed_tile": key.mixed_tile,
             "eps": key.eps,
             "out_eps": key.out_eps,
             "ln_eps": key.ln_eps,
