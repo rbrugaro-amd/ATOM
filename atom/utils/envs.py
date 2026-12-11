@@ -1465,6 +1465,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DCP_INDEX_EXCHANGE_STREAM": lambda: _flag_env(
         "ATOM_DCP_INDEX_EXCHANGE_STREAM", "1"
     ),
+    # Run the model runner on a High-priority stream (ROCm/ATOM#2604 port). HIP
+    # pools hardware queues per priority and a graph's parallel streams are
+    # always Normal, so they can never share the queue the graph is launched
+    # from (`atom/model_engine/compute_stream.py`). Ignored under TBO.
+    "ATOM_HIGH_PRIORITY_COMPUTE_STREAM": lambda: _flag_env(
+        "ATOM_HIGH_PRIORITY_COMPUTE_STREAM"
+    ),
     # Dual-stream MoE only when num_tokens <= threshold; 0 disables dual-stream registration.
     "ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD": lambda: int(
         os.getenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "1024")

@@ -51,6 +51,7 @@ _ATOM_ENV_VARS = [
     "ATOM_ENABLE_RELAXED_MTP",
     "ATOM_USE_FLYDSL_GATHER_KV_B_PROJ",
     "ATOM_USE_FLYDSL_FP8_PREFILL_ATTN",
+    "ATOM_HIGH_PRIORITY_COMPUTE_STREAM",
 ]
 
 _PROFILER_DETAIL_VARS = [
@@ -449,6 +450,13 @@ def test_mla_fp8_prefill_flag(monkeypatch):
     for value, expected in [("0", False), ("1", True), ("true", False)]:
         monkeypatch.setenv(name, value)
         assert getattr(_get_envs(), name) is expected
+
+
+def test_high_priority_compute_stream_flag(monkeypatch):
+    name = "ATOM_HIGH_PRIORITY_COMPUTE_STREAM"
+    assert getattr(_get_envs(), name) is False
+    monkeypatch.setenv(name, "1")
+    assert getattr(_get_envs(), name) is True
 
 
 def test_offload_env_vars_are_documented():
