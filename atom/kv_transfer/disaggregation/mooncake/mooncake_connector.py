@@ -1817,6 +1817,19 @@ class MooncakeConnector(KVConnectorBase):
                 "regions an attention backend publishes, and this model's "
                 "publishes none; use the moriio connector"
             )
+        if envs.ATOM_HIGH_PRIORITY_COMPUTE_STREAM and (
+            tt.gather_slot is not None or tt.scatter_slot is not None
+        ):
+            # The staged state-slot gather / scatter run on this connector's
+            # threads' default stream and are ordered against the forward only
+            # because it ran there too. ROCm/ATOM#2604 orders them with events
+            # and per-thread streams; that part is not in this port (the
+            # Kimi-K3 backends publish no slot hooks).
+            raise NotImplementedError(
+                "ATOM_HIGH_PRIORITY_COMPUTE_STREAM is not supported with "
+                "Mooncake staged state slots (DeepSeek-V4/V4.1 P/D) in this "
+                "tree; unset it"
+            )
         self.num_blocks = tt.num_blocks
         self._gather_slot = tt.gather_slot
         self._scatter_slot = tt.scatter_slot

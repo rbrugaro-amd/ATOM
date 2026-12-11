@@ -62,6 +62,10 @@ from atom.kv_transfer.disaggregation import (
 )
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
+from atom.model_engine.compute_stream import (
+    enter_compute_stream,
+    pool_fallback_stream,
+)
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
@@ -1051,6 +1055,14 @@ class ModelRunner:
             # forward returns the final (concatenated) output. See arm_aux_capture.
 
         torch.set_default_device(self.device)
+        # ATOM_HIGH_PRIORITY_COMPUTE_STREAM: only now that the model and the
+        # drafter are loaded. The loader hands each `weight_loader` to a thread
+        # pool whose threads launch on the default stream, which a torch stream
+        # is not ordered against, so an earlier switch would let the init
+        # `zero_`s and `process_weights_after_loading` race the copies.
+        # Warmup, graph capture and the first forward are all below; only the
+        # stream a graph is launched from matters.
+        enter_compute_stream(self.config, self.device)
         self.async_execute_stream = torch.cuda.Stream(self.device)
         self.allocate_forward_vars()
         self._arm_lossless(config)
@@ -5453,9 +5465,10 @@ class RapidServeModelRunner(ModelRunner):
     def forward(self, batch: ScheduledBatch) -> ScheduledBatchOutput:
         # Decode runs the model forward and its head on a dynamically selected
         # (optionally CU-masked) stream so they don't contend with prefill on
-        # the shared GPU; postprocess (sampling + async CPU copy) stays on the
-        # default stream. The stream pool is created by DecodeEngineCore via
-        # create_decode_stream_pool().
+        # the shared GPU; postprocess (sampling + async CPU copy) stays on this
+        # thread's current stream (the High-priority compute stream under
+        # ATOM_HIGH_PRIORITY_COMPUTE_STREAM). The stream pool is created by
+        # DecodeEngineCore via create_decode_stream_pool().
         stream = self._decode_streams[batch.cu_stream_fraction]
         self._done_event.record()
         stream.wait_event(self._done_event)
@@ -5760,7 +5773,7 @@ class RapidServeModelRunner(ModelRunner):
                 mask = self._cu_mask_for_fraction(f, upper=False)
                 self._prefill_streams[f] = self._stream_with_cu_mask(mask)
         # Full-CU fallback (no mask) — always present, sole entry in unconstrained mode
-        self._prefill_streams[None] = torch.cuda.Stream()
+        self._prefill_streams[None] = pool_fallback_stream(self.device)
         logger.info(
             f"Prefill stream pool created: fractions={list(self._prefill_streams.keys())}"
         )
@@ -5781,7 +5794,7 @@ class RapidServeModelRunner(ModelRunner):
                 mask = self._cu_mask_for_fraction(f, upper=True)
                 self._decode_streams[f] = self._stream_with_cu_mask(mask)
         # Full-CU fallback (no mask) — always present, sole entry in unconstrained mode
-        self._decode_streams[None] = torch.cuda.Stream()
+        self._decode_streams[None] = pool_fallback_stream(self.device)
         self._model_fwd_event = torch.cuda.Event()
         self._done_event = torch.cuda.Event()
         logger.info(
