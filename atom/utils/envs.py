@@ -850,6 +850,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_KIMI_KDA_ONORM_FUSION": lambda: (
         os.getenv("ATOM_KIMI_KDA_ONORM_FUSION", "0") == "1"
     ),
+    # Kimi-K3.1 TP8 decode (`kimi_k3/akr_attnres.py`): o_proj's all-reduce, the
+    # MLP-site AttnRes mix and post_attention_layernorm in one amd_kernels launch
+    # (`norm/allreduce_attnres_rmsnorm_h7168_ranks8`, vLLM's kernel), in the
+    # post-attention op of the MoE layers. Needs `amd_kernels` importable. Off
+    # (default): custom all-reduce + `_attn_res_fused`.
+    "ATOM_K3_AKR_ATTNRES_AR": lambda: os.getenv("ATOM_K3_AKR_ATTNRES_AR", "0") == "1",
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8
