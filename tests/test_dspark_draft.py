@@ -899,3 +899,12 @@ def test_m3_context_write_feeds_the_gathered_fc_output(monkeypatch):
     ((got, w),) = seen
     assert w == "kv_weight" and got.shape == (rows, hidden)
     torch.testing.assert_close(got, full(torch.cat(taps, -1)))
+
+
+def test_k3_dspark_fc_tp_off_by_default(monkeypatch):
+    from atom.utils import envs
+
+    monkeypatch.delenv("ATOM_K3_DSPARK_FC_TP", raising=False)
+    assert not envs.ATOM_K3_DSPARK_FC_TP
+    monkeypatch.setenv("ATOM_K3_DSPARK_FC_TP", "1")
+    assert envs.ATOM_K3_DSPARK_FC_TP

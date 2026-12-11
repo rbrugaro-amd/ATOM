@@ -869,6 +869,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Off (default): W_UV BMM + mailbox combine + fused gate/quant.
     "ATOM_K3_DSA_FUSED_COMBINE": lambda: os.getenv("ATOM_K3_DSA_FUSED_COMBINE", "0")
     == "1",
+    # Kimi-K3 DSpark GQA draft (incl. the released K3.1 SWA draft): the context
+    # projection `fc` ([hidden * 5 -> hidden], bf16, ~0.5 GB) split over TP by
+    # output column and all-gathered, as ROCm/ATOM#4300 does for MiniMax-M3.1.
+    # Off (default): replicated, every rank reads the whole weight.
+    "ATOM_K3_DSPARK_FC_TP": lambda: os.getenv("ATOM_K3_DSPARK_FC_TP", "0") == "1",
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8
