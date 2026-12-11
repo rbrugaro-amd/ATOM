@@ -30,7 +30,10 @@ from atom.model_ops.dcp_ops import (
 )
 from atom.model_ops.sparse_indexer_fp4 import FP4_QUANT_BLOCK_SIZE, fp4_q_scale_shape
 from atom.utils.custom_register import direct_register_custom_op
-from atom.utils.forward_context import get_forward_context
+from atom.utils.forward_context import (
+    get_forward_context,
+    graph_records_single_stream,
+)
 from atom.utils.tbo.ubatching import tbo_active
 
 from .layout import MFMA, PRESHUFFLE
@@ -138,6 +141,9 @@ def sparse_attn_indexer(
     # sizes its grid from `dsa_kv_indptr` (`num_tokens = shape[0] - 1` in
     # `triton_filter_and_convert_dcp_index_prefill`), not from this tensor.
     _dcp_gather_slack = max(get_dcp_world_size() - 1, 0)
+    # The compiled graph's own buffers, which a side stream must not read past
+    # this op's return (the graph may reuse them): see the decode fork below.
+    graph_inputs = (q_input.data_ptr(), weights.data_ptr())
     topk_indices = torch.empty(
         hidden_states.shape[0] + _dcp_gather_slack,
         topk_tokens,
@@ -321,29 +327,56 @@ def sparse_attn_indexer(
         # slots it owns -- ownership filter, slot localize and compaction all
         # inside the op -- straight into the forward's selection and its DCP
         # compact offsets, so nothing below is left to do.
-        dcp_decode_candidate_exchange_fused(
+        side = _decode_exchange_stream(indexer_module.decode_exchange_stream)
+        if side is not None and (
+            q_quant.data_ptr() in graph_inputs or weights_mqa.data_ptr() in graph_inputs
+        ):
+            # A key-write path that scores the graph's own q / weights (no
+            # fused writer): stay on this stream.
+            side = None
+        if side is not None:
+            # Fork after the key write: everything the side stream reads was
+            # made in this op (q_quant, weights_mqa, the FP4 q scales) or is
+            # persistent (the index cache, the metadata buffers), so no buffer
+            # of the compiled graph around the op is read past its return.
+            side.wait_stream(torch.cuda.current_stream())
+            for t in (q_quant, weights_mqa, q_fp4_scale):
+                if t is not None:
+                    t.record_stream(side)
+            with torch.cuda.stream(side):
+                _dcp_decode_exchange(
+                    attn_metadata,
+                    context,
+                    indexer_module,
+                    indexer_fp4,
+                    q_quant,
+                    q_fp4_scale,
+                    kv_cache,
+                    weights_mqa,
+                    topk_tokens,
+                    max_model_len,
+                    runner_block_size,
+                    stable_topk,
+                    cp_kv_cache_interleave_size,
+                    weights_scale,
+                )
+            attn_metadata.index_exchange_done = side.record_event()
+            return
+        _dcp_decode_exchange(
             attn_metadata,
-            # The running rows, padding included: every DCP rank exchanges the
-            # same shape, an idle one too.
-            q_quant[: context.running_tokens].reshape(
-                context.running_bs, -1, *q_quant.shape[1:]
-            ),
-            kv_cache if indexer_fp4 else kv_cache.unsqueeze(-2),
+            context,
+            indexer_module,
+            indexer_fp4,
+            q_quant,
+            q_fp4_scale,
+            kv_cache,
             weights_mqa,
-            get_dcp_rank(),
-            context.running_tokens,
             topk_tokens,
             max_model_len,
             runner_block_size,
             stable_topk,
             cp_kv_cache_interleave_size,
-            out_kv_indices=attn_metadata.sparse_kv_indices,
-            out_kv_indptr=attn_metadata.dcp_sparse_kv_indptr,
-            owned_counts=attn_metadata.dcp_owned_counts,
-            q_scale=q_fp4_scale,
-            kv_scale=indexer_module.k_cache.kv_cache_scale if indexer_fp4 else None,
-            weights_scale=weights_scale,
-            cache_layout=indexer_module._index_cache_layout,
+            weights_scale,
         )
         return
     rows = attn_metadata.index_rows
@@ -510,6 +543,60 @@ def _dcp_prefill_exchange(
             cp_kv_cache_interleave_size=interleave_size,
         )
     metadata.index_exchange_done = exchange.record_event()
+
+
+def _dcp_decode_exchange(
+    attn_metadata,
+    context,
+    indexer_module,
+    indexer_fp4,
+    q_quant,
+    q_fp4_scale,
+    kv_cache,
+    weights_mqa,
+    topk_tokens,
+    max_model_len,
+    runner_block_size,
+    stable_topk,
+    cp_kv_cache_interleave_size,
+    weights_scale,
+):
+    """A DCP decode's fused candidate exchange, on the current stream."""
+    dcp_decode_candidate_exchange_fused(
+        attn_metadata,
+        # The running rows, padding included: every DCP rank exchanges the
+        # same shape, an idle one too.
+        q_quant[: context.running_tokens].reshape(
+            context.running_bs, -1, *q_quant.shape[1:]
+        ),
+        kv_cache if indexer_fp4 else kv_cache.unsqueeze(-2),
+        weights_mqa,
+        get_dcp_rank(),
+        context.running_tokens,
+        topk_tokens,
+        max_model_len,
+        runner_block_size,
+        stable_topk,
+        cp_kv_cache_interleave_size,
+        out_kv_indices=attn_metadata.sparse_kv_indices,
+        out_kv_indptr=attn_metadata.dcp_sparse_kv_indptr,
+        owned_counts=attn_metadata.dcp_owned_counts,
+        q_scale=q_fp4_scale,
+        kv_scale=indexer_module.k_cache.kv_cache_scale if indexer_fp4 else None,
+        weights_scale=weights_scale,
+        cache_layout=indexer_module._index_cache_layout,
+    )
+
+
+def _decode_exchange_stream(stream):
+    """The side stream a DCP decode's exchange runs on (ATOM_K3_DSA_INDEXER_STREAM),
+    or None: unset, under TBO (whose micro-batches already own the streams), or
+    in a graph window ATOM_GRAPH_SIDE_STREAMS keeps on one stream. Graph capture
+    is fine otherwise: the fork and its join (`MLAAttention._dcp_decode`) are
+    both inside the captured step."""
+    if stream is None or tbo_active() or graph_records_single_stream():
+        return None
+    return stream
 
 
 def _exchange_stream(stream):

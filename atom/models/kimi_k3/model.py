@@ -26,6 +26,7 @@ from einops import rearrange
 from torch import nn
 
 from atom.config import Config, QuantizationConfig, get_current_atom_config
+from atom.distributed.dcp_utils import get_dcp_world_size
 from atom.distributed.tp_rows import TpRowShard
 from atom.model_ops.attention_mla import MLAModules, qrep_tp_override
 from atom.model_ops.attention_residual import AttnRes
@@ -919,6 +920,17 @@ class KimiFullAttention(nn.Module):
             # A DCP prefill's top-k exchange runs there while `self.attn`
             # projects q (`sparse_attn_indexer`).
             self.indexer.exchange_stream = alt_stream
+        # ATOM_K3_DSA_INDEXER_STREAM: a DCP decode's candidate exchange runs on
+        # the alt stream too, while the main stream runs g_proj and the MLA
+        # query/KV prologue; the layer's sparse MLA joins it.
+        self.dsa_indexer_stream = (
+            self.indexer is not None
+            and alt_stream is not None
+            and get_dcp_world_size() > 1
+            and envs.ATOM_K3_DSA_INDEXER_STREAM
+        )
+        if self.dsa_indexer_stream:
+            self.indexer.decode_exchange_stream = alt_stream
         mla_modules = MLAModules(
             q_lora_rank=self.q_lora_rank,
             kv_lora_rank=self.kv_lora_rank,
@@ -1048,8 +1060,14 @@ class KimiFullAttention(nn.Module):
                 positions,
                 projected_k_weights=(projected[3], projected[4]),
             )
-        attn_out = self.attn(q, kv, k_rope, positions, q_scale=q_scale)
-        gate = self.g_proj(hidden_states, hidden_states_scale)
+        if self.dsa_indexer_stream:
+            # g_proj ahead of the attention, so it runs beside the indexer's
+            # side-stream exchange rather than after the sparse MLA's join.
+            gate = self.g_proj(hidden_states, hidden_states_scale)
+            attn_out = self.attn(q, kv, k_rope, positions, q_scale=q_scale)
+        else:
+            attn_out = self.attn(q, kv, k_rope, positions, q_scale=q_scale)
+            gate = self.g_proj(hidden_states, hidden_states_scale)
         # BF16 output gating uses the shared fused sigmoid/mul. When o_proj
         # runs FP8, the same helper also folds in its activation quantization.
         attn_out, attn_scale = fused_sigmoid_mul_maybe_quant(

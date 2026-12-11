@@ -1633,6 +1633,9 @@ class Indexer(nn.Module):
         # fused q norm + quant for q_b_proj); set by the owning attention
         self.quantized_q = False
         self.exchange_stream = None
+        # A DCP decode's candidate exchange runs here when set (the owner's
+        # ATOM_K3_DSA_INDEXER_STREAM); the layer's sparse MLA joins it.
+        self.decode_exchange_stream = None
         if external_k_weights and pcp_is_enabled():
             raise ValueError(
                 "External indexer projections require PCP1: the PCP op "

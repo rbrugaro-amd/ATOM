@@ -601,6 +601,16 @@ fused_gemm_afp4wfp4_preshuffle_split_cat = None
 fused_gemm_a8w8_blockscale_preshuffle_split_cat = None
 
 
+def _join_index_exchange(attn_metadata) -> None:
+    """Make the current stream wait for this layer's indexer exchange when it
+    ran on a side stream (a decode under ATOM_K3_DSA_INDEXER_STREAM, a "q"
+    prefill), then clear it: each sparse layer forks and joins its own."""
+    done = getattr(attn_metadata, "index_exchange_done", None)
+    if done is not None:
+        torch.cuda.current_stream().wait_event(done)
+        attn_metadata.index_exchange_done = None
+
+
 def qrep_tp_override(tp_size: int) -> dict:
     """Effective-TP kwargs for the query projection under QREP, or ``{}`` if off.
 
@@ -1913,6 +1923,11 @@ class MLAAttention(nn.Module):
         """
         from atom.model_ops.dcp_ops import dcp_all_gather_query_heads
 
+        # The indexer's side-stream exchange (ATOM_K3_DSA_INDEXER_STREAM) ran
+        # beside the prologue above; join it before the query gather, so two
+        # cross-rank kernels never run at once, and before the decode reads
+        # the selection.
+        _join_index_exchange(attn_metadata)
         if not use_qrep:
             q_out = dcp_all_gather_query_heads(self.dcp_group, q_out)
         o, lse = self._forward_decode(q_out, kv_cache, attn_metadata, return_lse=True)
@@ -3159,6 +3174,9 @@ class MLAAttention(nn.Module):
         causal = attn_metadata.causal
         assert kv_c_and_k_pe_cache.numel() > 0
         assert attn_metadata is not None
+        # Any decode reading a side-stream selection waits for it (a no-op once
+        # `_dcp_decode` has joined it).
+        _join_index_exchange(attn_metadata)
         B = q.shape[0]
 
         if q_prepadded:
