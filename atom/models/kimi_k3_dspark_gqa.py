@@ -158,6 +158,9 @@ class KimiK3DSparkGQAAttention(nn.Module):
 
         self.kv = KVCacheBinding(layer_num)
         self.block_attn = None
+        # ATOM_K3_DSPARK_QK_FUSED: the block pass's q/k norm, RoPE, K/V clamp
+        # and cache write in one launch (`triton_block_qkv_norm_rope_cache`).
+        self.qk_fused = envs.ATOM_K3_DSPARK_QK_FUSED
 
     def use_block_read(self, block_attn) -> None:
         """Read the block through `block_attn`, and bind only a pool it was
@@ -178,6 +181,10 @@ class KimiK3DSparkGQAAttention(nn.Module):
         fwd_ctx = get_forward_context()
         attn_metadata = fwd_ctx.attn_metadata
 
+        if self.qk_fused and self.kv.bound:
+            o = self._forward_fused(positions, hidden_states, attn_metadata)
+            if o is not None:
+                return o
         q, k, v = self._qkv(hidden_states)
         q, k = self.qk_norm(q, k)
         # Norm, then rope: the reference's order.
@@ -194,6 +201,45 @@ class KimiK3DSparkGQAAttention(nn.Module):
         # The write goes FIRST: the read takes the block's own T rows out of
         # the pool with the prefix, and the next block's prefix is these rows.
         self._write_kv(k, v, attn_metadata.slot_mapping[:n], k_cache, v_cache)
+        o = self._attend_block(q, attn_metadata, k_cache, v_cache)
+        return linear_out(self.o_proj(o))
+
+    def _forward_fused(self, positions, hidden_states, attn_metadata):
+        """`forward` with the q/k norm, RoPE and K/V write in one launch; None
+        where the bound cache is not one it writes (the unfused path serves)."""
+        from atom.model_ops.triton_dspark_ctx_kv import (
+            block_cache_ok,
+            triton_block_qkv_norm_rope_cache,
+        )
+
+        k_cache, v_cache = self.kv.k_cache, self.kv.v_cache
+        if not (
+            block_cache_ok(k_cache, v_cache)
+            and isinstance(self.kv.k_scale, torch.Tensor)
+            and k_cache.shape[3] == self.head_dim
+        ):
+            return None
+        qkv = linear_out(self.qkv_proj(hidden_states))
+        n = qkv.shape[0]
+        rope = self.rotary_emb
+        half = self.head_dim // 2
+        q = triton_block_qkv_norm_rope_cache(
+            qkv,
+            self.num_heads,
+            self.num_kv_heads,
+            positions,
+            attn_metadata.slot_mapping[:n],
+            self.q_norm.weight,
+            self.k_norm.weight,
+            rope.cos_cache.view(rope.cos_cache.shape[0], -1)[:, :half],
+            rope.sin_cache.view(rope.sin_cache.shape[0], -1)[:, :half],
+            # DualRMSNorm normalises both with q_norm's eps
+            self.q_norm.eps,
+            k_cache,
+            v_cache,
+            self.kv.k_scale,
+            self.kv.v_scale,
+        )
         o = self._attend_block(q, attn_metadata, k_cache, v_cache)
         return linear_out(self.o_proj(o))
 

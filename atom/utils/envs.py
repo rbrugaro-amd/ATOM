@@ -836,6 +836,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # unified attention (backend="gluon") instead of its Triton default.
     "ATOM_K3_DSPARK_SWA_GLUON": lambda: os.getenv("ATOM_K3_DSPARK_SWA_GLUON", "0")
     == "1",
+    # Kimi-K3 DSpark GQA draft: each layer's block pass runs q/k RMSNorm, RoPE,
+    # the K/V clamp and the cache write in one Triton launch
+    # (`triton_block_qkv_norm_rope_cache`) instead of five.
+    "ATOM_K3_DSPARK_QK_FUSED": lambda: os.getenv("ATOM_K3_DSPARK_QK_FUSED", "0") == "1",
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8
