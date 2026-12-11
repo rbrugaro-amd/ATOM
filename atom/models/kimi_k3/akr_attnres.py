@@ -173,3 +173,148 @@ def site_fusion(layer) -> SiteFusion | None:
                 "Kimi-K3 fused all-reduce + AttnRes + RMSNorm on (o_proj -> MLP site)",
             )
     return fusion
+
+
+# ---- the layer-input site (ATOM_K3_AKR_ATTNRES_INPUT) ------------------------
+#
+# vLLM's other use of the kernel: the MoE's final all-reduce is deferred into
+# the next layer's input AttnRes. Layer L's akr MoE chain then hands back its
+# TP partial (``LayerChain.forward(defer=True)``), and layer L + 1's
+# self-attention site (prefix add, block mix, the bank write when a block
+# closes, input_layernorm) runs with that all-reduce in one launch, plus the
+# per-token FP8 quant where input_layernorm folds one for its consumer (the
+# KDA in_proj). Both ends decide per step from the row count alone
+# (``InputSite.defers``), so they always agree; a step either takes neither.
+
+
+def input_enabled() -> bool:
+    return os.environ.get("ATOM_K3_AKR_ATTNRES_INPUT", "0") == "1"
+
+
+class InputSite:
+    """Layer ``layer``'s self-attention site fed by ``prev``'s deferred MoE
+    partial. Bound on first use (collective); ``reason`` when it cannot."""
+
+    def __init__(self, layer, prev) -> None:
+        self.layer, self.prev = layer, prev
+        self.reason = None
+        self._bound = False
+
+    def _bind(self) -> None:
+        self._bound = True
+        try:
+            from atom.models.kimi_k3 import akr_moe
+
+            lib = _lib()
+            if not lib.available():
+                raise RuntimeError("needs gfx950 with FlyDSL")
+            site = self.layer.self_attention_attn_res
+            if not site.enabled or site.out_norm is None or site.num_blocks is None:
+                raise RuntimeError("needs an enabled, bounded AttnRes with out_norm")
+            if self.layer.hidden_size != HIDDEN:
+                raise RuntimeError(f"hidden {self.layer.hidden_size}, needs {HIDDEN}")
+            chain = akr_moe.layer_chain(self.prev.block_sparse_moe)
+            if chain is None or chain.reason is not None:
+                raise RuntimeError("the previous layer runs no akr MoE chain")
+            self.chain = chain
+            self.site = site
+            self.quant = site.out_quant_dtype
+            closes = site.block_size is not None and (
+                site.layer_idx % site.block_size == 0
+            )
+            self.write_idx = site.layer_idx // site.block_size if closes else -1
+            # bank rows the call reads (and writes, when the block closes)
+            self.bank_rows = site.num_blocks + (1 if closes else 0)
+            self.norm_w = _bf16(site.norm.weight)
+            self.qk_w = _bf16(site.proj.weight)
+            self.out_w = _bf16(site.out_norm.weight)
+            self.eps = float(site.eps)
+            self.out_eps = float(site.out_eps)
+            self.comm = _comm(self.out_w.device)
+            why = self.comm if isinstance(self.comm, str) else None
+            if why:
+                raise RuntimeError(why)
+        except Exception as e:  # noqa: BLE001 - any failure keeps the stock path
+            self.reason = f"{type(e).__name__}: {e}"
+            _log_once(
+                "attnres-in-off:" + self.reason,
+                "Kimi-K3 fused all-reduce + AttnRes off at layer %d's input: %s",
+                self.layer.layer_idx,
+                self.reason,
+            )
+        else:
+            _log_once(
+                "attnres-in:on",
+                "Kimi-K3 fused all-reduce + AttnRes + RMSNorm on at the layer "
+                "inputs (MoE final all-reduce deferred)",
+            )
+
+    def defers(self, rows: int) -> bool:
+        """Whether a step of ``rows`` rows defers ``prev``'s final all-reduce
+        into this site: a function of the rows and of load-time state only,
+        the same at both ends of every rank."""
+        if not self._bound:
+            self._bind()
+        if self.reason is not None:
+            return False
+        from atom.models.kimi_k3 import akr_moe
+
+        moe = self.prev.block_sparse_moe
+        return (
+            1 <= rows <= min(akr_moe.max_rows(), self.comm_rows())
+            and not moe.takes_row_tail(rows)
+            # a drafter tap on prev's output reads the whole sum
+            and not self.prev._forward_hooks
+            and not self.prev._forward_pre_hooks
+        )
+
+    def comm_rows(self) -> int:
+        from amd_kernels.norm.allreduce_attnres_rmsnorm_h7168_ranks8 import kernel
+
+        return kernel.MAX_ROWS
+
+    def __call__(self, partial, prefix, block_residual):
+        """``(hidden, prefix_out)`` of the site on ``prefix + all-reduce(partial)``:
+        ``hidden`` bf16, or ``(fp8, scale)`` where the site folds the quant;
+        ``prefix_out`` None when the block closes (banked)."""
+        bank = None if block_residual is None else block_residual[:, : self.bank_rows]
+        args = (
+            partial,
+            prefix,
+            bank,
+            self.norm_w,
+            self.qk_w,
+            self.site.num_blocks if bank is not None else 0,
+            self.write_idx if bank is not None else -1,
+            self.out_w,
+            self.eps,
+            self.out_eps,
+        )
+        why = _lib().allreduce_attnres_rmsnorm_blocker(self.comm, *args)
+        if why is not None:
+            # the partial still needs its all-reduce: the stock site on the sum
+            _log_once(
+                "attnres-in-declined:" + why.split(":")[-1][:40],
+                "Kimi-K3 fused all-reduce + AttnRes declined a layer input: %s",
+                why,
+            )
+            from aiter.dist.communication_op import tensor_model_parallel_all_reduce
+
+            return self.site(
+                prefix,
+                block_residual,
+                tensor_model_parallel_all_reduce(partial),
+                None,
+                close_block=True,
+            )
+        out, pout = self.comm.allreduce_attnres_rmsnorm(*args)
+        if self.quant is not None:
+            from aiter import QuantType, get_hip_quant
+
+            out = get_hip_quant(QuantType.per_Token)(out, quant_dtype=self.quant)
+        return out, (None if self.write_idx >= 0 else pout)
+
+
+def input_site(layer):
+    """The layer's ``InputSite`` (set at model build), or None."""
+    return getattr(layer, "_akr_input", None)

@@ -199,8 +199,10 @@ class LayerChain:
         chain's first return is already the whole output."""
         return self.zeros[:m]
 
-    def forward(self, moe, x: torch.Tensor) -> torch.Tensor:
-        """The routed + shared output of the layer, [M, H] bf16, all-reduced."""
+    def forward(self, moe, x: torch.Tensor, defer: bool = False) -> torch.Tensor:
+        """The routed + shared output of the layer, [M, H] bf16, all-reduced;
+        with ``defer`` this rank's TP partial of it (the next layer's input
+        site reduces it, ATOM_K3_AKR_ATTNRES_INPUT)."""
         from aiter.dist.communication_op import tensor_model_parallel_all_reduce
 
         lib, gl = _lib(), _gemm()
@@ -237,6 +239,8 @@ class LayerChain:
             None,
             self.eps,
         )
+        if defer:
+            return shared
         return tensor_model_parallel_all_reduce(shared)
 
 

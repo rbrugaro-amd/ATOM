@@ -678,9 +678,13 @@ class KimiSparseMoeBlock(nn.Module):
         return self.routed_expert_up_proj(routed_output)
 
     def forward(
-        self, hidden_states: torch.Tensor
+        self, hidden_states: torch.Tensor, defer_final: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Returns ``(first, shared)``, where ``shared`` may be None.
+
+        ``defer_final`` (ATOM_K3_AKR_ATTNRES_INPUT, decided by the next
+        layer's `akr_attnres.InputSite.defers`): the akr chain hands back its
+        TP partial, which the next layer's input site all-reduces.
 
         When both tensors are present, the next apply_attn_res folds them
         into its prefix. Deferring that add removes a [T, H] kernel and its
@@ -703,9 +707,15 @@ class KimiSparseMoeBlock(nn.Module):
             and not torch.compiler.is_compiling()
         ):
             # a second (zero) tensor: the deferral callers (the post-attention
-            # op) take two; the first is the whole output
-            return chain.forward(self, hidden_states), chain.deferred(
-                hidden_states.shape[0]
+            # op) take two; the first is the whole output (or, deferred, its
+            # TP partial)
+            return chain.forward(self, hidden_states, defer=defer_final), (
+                chain.deferred(hidden_states.shape[0])
+            )
+        if defer_final:
+            raise RuntimeError(
+                f"{self.prefix}: the final all-reduce was deferred, but the akr "
+                "chain did not take the step"
             )
         if self._use_dual_stream:
             if self._defer_shared_add:
@@ -2537,6 +2547,74 @@ kimi_k3_post_attention_forward_op = direct_register_custom_op(
 )
 
 
+# ATOM_K3_AKR_ATTNRES_INPUT: a layer's self-attention AttnRes site, whose
+# `pending_add` is the previous layer's MoE TP partial on the steps that defer
+# its final all-reduce (`akr_attnres.InputSite.defers`) and the reduced output
+# otherwise. Returns (y, y_scale, prefix_out): y bf16, or FP8 with its
+# per-token scale where input_layernorm folds the quant (else y_scale is empty);
+# prefix_out empty where the site closes a block.
+
+
+def _akr_input_site_shapes(prefix, layer):
+    site = layer.self_attention_attn_res
+    rows = prefix.shape[0]
+    quant = site.out_quant_dtype
+    y_dtype = prefix.dtype if quant is None else quant
+    return rows, y_dtype, quant is not None, layer._akr_input_closes
+
+
+def kimi_k3_akr_input_site(
+    prefix: torch.Tensor,
+    block_residual: torch.Tensor | None,
+    pending_add: torch.Tensor | None,
+    pending_add2: torch.Tensor | None,
+    layer_name: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    self = get_current_atom_config().compilation_config.static_forward_context[
+        layer_name
+    ]
+    rows, _, quant, closes = _akr_input_site_shapes(prefix, self)
+    if pending_add is not None and self._akr_input.defers(rows):
+        hidden, prefix_out = self._akr_input(pending_add, prefix, block_residual)
+    else:
+        hidden, prefix_out = self.self_attention_attn_res(
+            prefix, block_residual, pending_add, pending_add2, close_block=True
+        )
+    if quant:
+        y, y_scale = hidden
+    else:
+        y, y_scale = hidden, prefix.new_empty((0,), dtype=torch.float32)
+    if closes or prefix_out is None:
+        prefix_out = prefix.new_empty((0,))
+    return y, y_scale, prefix_out
+
+
+def _kimi_k3_akr_input_site_fake(
+    prefix: torch.Tensor,
+    block_residual: torch.Tensor | None,
+    pending_add: torch.Tensor | None,
+    pending_add2: torch.Tensor | None,
+    layer_name: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    self = get_current_atom_config().compilation_config.static_forward_context[
+        layer_name
+    ]
+    rows, y_dtype, quant, closes = _akr_input_site_shapes(prefix, self)
+    y = torch.empty((rows, prefix.shape[1]), dtype=y_dtype, device=prefix.device)
+    y_scale = prefix.new_empty((rows, 1) if quant else (0,), dtype=torch.float32)
+    prefix_out = prefix.new_empty((0,)) if closes else torch.empty_like(prefix)
+    return y, y_scale, prefix_out
+
+
+kimi_k3_akr_input_site_op = direct_register_custom_op(
+    op_name="kimi_k3_akr_input_site",
+    op_func=kimi_k3_akr_input_site,
+    mutates_args=(),
+    fake_impl=_kimi_k3_akr_input_site_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
 # K3 attention-input AttnRes mix of a layer whose predecessor's row tail may
 # hand it the residual on each rank's own rows (ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES).
 # Returns (mixed, scale, prefix), all fresh tensors; scale is a (1,) dummy
@@ -2760,6 +2838,11 @@ class KimiDecoderLayer(nn.Module):
             block_size=getattr(config, "attn_res_block_size", None),
             layer_idx=layer_num + 1,
         )
+        # ATOM_K3_AKR_ATTNRES_INPUT (set by KimiLinearModel): this layer's
+        # input site (an akr_attnres.InputSite) and the next layer, whose
+        # input site may take this layer's MoE partial.
+        self._akr_input = None
+        self._akr_next = None
 
     def _ffn(
         self, hidden_states: torch.Tensor
@@ -2770,6 +2853,10 @@ class KimiDecoderLayer(nn.Module):
         as ``add_hidden2``. A dense MLP has nothing to defer.
         """
         if hasattr(self, "block_sparse_moe"):
+            nxt = self._akr_next
+            defer = nxt is not None and nxt._akr_input.defers(hidden_states.shape[0])
+            if defer:
+                return self.block_sparse_moe(hidden_states, defer_final=True)
             return self.block_sparse_moe(hidden_states)
         return self.mlp(hidden_states), None
 
@@ -2982,18 +3069,31 @@ class KimiDecoderLayer(nn.Module):
         # ordinary pre-norm residual step. input_layernorm and
         # post_attention_layernorm are its out_norms, so hidden_states comes
         # back already normed at both.
-        if not getattr(self, "receives_rows", False):
+        if getattr(self, "receives_rows", False):
+            # A wired receiver (ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES); never closes.
+            hidden_states, prefix_sum = self._attention_input_on_rows(
+                hidden_states, block_residual, pending_add, pending_add2
+            )
+        elif getattr(self, "_akr_input", None) is not None:
+            # ATOM_K3_AKR_ATTNRES_INPUT: the previous layer's MoE may have
+            # handed back its TP partial; the op all-reduces it in the site
+            y, y_scale, prefix_out = kimi_k3_akr_input_site_op(
+                hidden_states,
+                block_residual,
+                pending_add,
+                pending_add2,
+                self.layer_name,
+            )
+            site = self.self_attention_attn_res
+            hidden_states = y if site.out_quant_dtype is None else (y, y_scale)
+            prefix_sum = None if self._akr_input_closes else prefix_out
+        else:
             hidden_states, prefix_sum = self.self_attention_attn_res(
                 hidden_states,
                 block_residual,
                 pending_add,
                 pending_add2,
                 close_block=True,
-            )
-        else:
-            # A wired receiver (ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES); never closes.
-            hidden_states, prefix_sum = self._attention_input_on_rows(
-                hidden_states, block_residual, pending_add, pending_add2
             )
 
         if self.is_linear_attn:
@@ -3163,6 +3263,7 @@ class KimiLinearModel(nn.Module):
                 wired,
                 max(len(resident) - 1, 0),
             )
+        self._wire_akr_input_sites()
         use_attn_residuals = getattr(config, "attn_res_block_size", None) is not None
         if get_pp_group().is_last_rank:
             self.norm = RMSNorm(
@@ -3192,6 +3293,26 @@ class KimiLinearModel(nn.Module):
             )
         else:
             self.norm = PPMissingLayer()
+
+    def _wire_akr_input_sites(self) -> None:
+        """ATOM_K3_AKR_ATTNRES_INPUT: pair each akr-chain MoE layer with the
+        next layer, whose input site may take its TP partial. Static (the
+        graph runs the op on those layers); each step decides the deferral."""
+        if not (akr_attnres.input_enabled() and akr_moe.enabled()):
+            return
+        cc = get_current_atom_config().compilation_config
+        for i in range(self.start_layer + 1, self.end_layer):
+            prev, cur = self.layers[i - 1], self.layers[i]
+            site = cur.self_attention_attn_res
+            if not (prev.post_attention_op and site.enabled and site.block_size):
+                continue
+            cur._akr_input = akr_attnres.InputSite(cur, prev)
+            cur._akr_input_closes = site.layer_idx % site.block_size == 0
+            # A plain attribute: through nn.Module.__setattr__ the next layer
+            # would become a submodule of this one, renaming its parameters
+            # (the checkpoint's names would then miss them).
+            object.__setattr__(prev, "_akr_next", cur)
+            cc.static_forward_context.setdefault(cur.layer_name, cur)
 
     def make_empty_intermediate_tensors(
         self, batch_size: int, dtype: torch.dtype, device: torch.device

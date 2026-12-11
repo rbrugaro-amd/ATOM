@@ -4322,6 +4322,9 @@ class Config:
         from atom.model_ops.minimax_m3.tp1_prefill import path_enabled
 
         factors.append(path_enabled(self))
+        # Kimi-K3's layer-input AttnRes runs as another op (and returns other
+        # tensors) with the MoE final all-reduce deferred into it.
+        factors.append(("kimi_akr_attnres_input", bool(envs.ATOM_K3_AKR_ATTNRES_INPUT)))
         # The sparse-attention indexer bakes max_model_len and max_num_seqs into
         # the graph as constants, so a cache built for a smaller max_model_len
         # faults on the first decode past the old width.

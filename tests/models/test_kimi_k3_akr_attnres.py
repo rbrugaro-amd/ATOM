@@ -127,3 +127,144 @@ def test_sites_it_cannot_take_keep_the_stock_path(lib, site, hidden, available, 
     fusion = akr_attnres.site_fusion(layer(site, hidden))
     assert reason in fusion.reason
     assert fusion(torch.zeros(2, H), None, None) is None
+
+
+# ---- ATOM_K3_AKR_ATTNRES_INPUT ----------------------------------------------
+
+
+class InSite(Site):
+    def __init__(self, layer_idx, quant=None):
+        super().__init__(num_blocks=-(-layer_idx // 12), quant=quant)
+        self.block_size, self.layer_idx = 12, layer_idx
+        self.calls = []
+
+    def __call__(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        return "stock", "stock-prefix"
+
+
+def pair(monkeypatch, lib, layer_idx=13, row_tail=False, hooks=False, chain=True):
+    from atom.models.kimi_k3 import akr_moe
+
+    monkeypatch.setenv("ATOM_K3_AKR_ATTNRES_INPUT", "1")
+    monkeypatch.setattr(
+        akr_moe, "layer_chain", lambda moe: NS(reason=None) if chain else None
+    )
+    monkeypatch.setattr(akr_moe, "max_rows", lambda: 192)
+    monkeypatch.setattr(akr_attnres.InputSite, "comm_rows", lambda self: 256)
+    prev = NS(
+        block_sparse_moe=NS(takes_row_tail=lambda rows: row_tail),
+        _forward_hooks={1: "tap"} if hooks else {},
+        _forward_pre_hooks={},
+    )
+    cur = NS(
+        self_attention_attn_res=InSite(layer_idx),
+        hidden_size=H,
+        layer_idx=layer_idx,
+    )
+    return akr_attnres.InputSite(cur, prev), cur
+
+
+def test_input_off_by_default(monkeypatch):
+    monkeypatch.delenv("ATOM_K3_AKR_ATTNRES_INPUT", raising=False)
+    assert not akr_attnres.input_enabled()
+
+
+@pytest.mark.parametrize(
+    "rows,kw,defers",
+    [
+        (80, {}, True),
+        (192, {}, True),
+        (0, {}, False),
+        (193, {}, False),
+        (80, {"row_tail": True}, False),
+        (80, {"hooks": True}, False),
+        (80, {"chain": False}, False),
+    ],
+)
+def test_both_ends_decide_from_the_rows(monkeypatch, lib, rows, kw, defers):
+    site, _ = pair(monkeypatch, lib, **kw)
+    assert site.defers(rows) is defers
+    assert site.defers(rows) is defers  # bound once, same answer
+
+
+@pytest.mark.parametrize("layer_idx,closes", [(13, False), (24, True)])
+def test_input_call_reduces_the_partial_in_the_site(
+    monkeypatch, lib, layer_idx, closes
+):
+    site, cur = pair(monkeypatch, lib, layer_idx=layer_idx)
+    assert site.defers(16)
+    partial, prefix, bank = (
+        torch.zeros(16, H),
+        torch.zeros(16, H),
+        torch.zeros(16, 8, H),
+    )
+    out, prefix_out = site(partial, prefix, bank)
+    (args,) = site.comm.calls
+    nb = -(-layer_idx // 12)
+    assert args[0] is partial and args[1] is prefix and args[5] == nb
+    assert args[2].shape[1] == nb + int(closes)
+    assert args[6] == (layer_idx // 12 if closes else -1)
+    assert out == "out" and prefix_out == (None if closes else "prefix")
+    assert not cur.self_attention_attn_res.calls
+
+
+def test_a_declined_input_call_reduces_then_runs_the_stock_site(monkeypatch, lib):
+    site, cur = pair(monkeypatch, lib)
+    assert site.defers(16)
+    lib.why = "allreduce_attnres_rmsnorm: layout"
+    import importlib
+
+    comm_op = importlib.import_module("aiter.dist.communication_op")
+
+    monkeypatch.setattr(
+        comm_op, "tensor_model_parallel_all_reduce", lambda t: ("AR", t)
+    )
+    partial, prefix, bank = (
+        torch.zeros(16, H),
+        torch.zeros(16, H),
+        torch.zeros(16, 8, H),
+    )
+    assert site(partial, prefix, bank) == ("stock", "stock-prefix")
+    ((args, kwargs),) = cur.self_attention_attn_res.calls
+    assert args[0] is prefix and args[1] is bank
+    assert args[2][0] == "AR" and args[2][1] is partial
+    assert args[3] is None and kwargs == {"close_block": True}
+
+
+def test_pairing_leaves_the_module_tree_alone(monkeypatch):
+    """The producer's link to the next layer must not register it as a
+    submodule: its parameters would be renamed and miss the checkpoint."""
+    from torch import nn
+
+    from atom.models.kimi_k3 import akr_moe, model
+
+    monkeypatch.setenv("ATOM_K3_AKR_ATTNRES_INPUT", "1")
+    monkeypatch.setattr(akr_moe, "enabled", lambda: True)
+    ctx = {}
+    monkeypatch.setattr(
+        model,
+        "get_current_atom_config",
+        lambda: NS(compilation_config=NS(static_forward_context=ctx)),
+    )
+
+    class Layer(nn.Module):
+        def __init__(self, idx):
+            super().__init__()
+            self.w = nn.Parameter(torch.zeros(1))
+            self.layer_name = f"model.layers.{idx}"
+            self.post_attention_op = True
+            self.self_attention_attn_res = NS(
+                enabled=True, block_size=12, layer_idx=idx
+            )
+            self._akr_input = None
+            self._akr_next = None
+
+    layers = nn.ModuleList([Layer(i) for i in range(3)])
+    names = [n for n, _ in layers.named_parameters()]
+    stub = NS(layers=layers, start_layer=0, end_layer=3)
+    model.KimiLinearModel._wire_akr_input_sites(stub)
+    assert [n for n, _ in layers.named_parameters()] == names
+    assert layers[0]._akr_next is layers[1] and layers[1]._akr_next is layers[2]
+    assert layers[0]._akr_input is None and layers[2]._akr_input.prev is layers[1]
+    assert not layers[0]._modules and set(ctx) == {"model.layers.1", "model.layers.2"}

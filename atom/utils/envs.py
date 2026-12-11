@@ -890,6 +890,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # post-attention op of the MoE layers. Needs `amd_kernels` importable. Off
     # (default): custom all-reduce + `_attn_res_fused`.
     "ATOM_K3_AKR_ATTNRES_AR": lambda: os.getenv("ATOM_K3_AKR_ATTNRES_AR", "0") == "1",
+    # Kimi-K3.1 TP8 decode (`kimi_k3/akr_attnres.py` InputSite), with
+    # ATOM_K3_AKR_MOE: the akr MoE chain hands back its TP partial and the next
+    # layer's input site runs the all-reduce, its AttnRes mix (+ bank write) and
+    # input_layernorm in one amd_kernels launch (+ the per-token FP8 quant where
+    # input_layernorm folds one), as vLLM defers its final all-reduce. Not on a
+    # layer a drafter taps, nor past the chain's or the kernel's rows. Off
+    # (default): the chain all-reduces its output itself.
+    "ATOM_K3_AKR_ATTNRES_INPUT": lambda: os.getenv("ATOM_K3_AKR_ATTNRES_INPUT", "0")
+    == "1",
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8
