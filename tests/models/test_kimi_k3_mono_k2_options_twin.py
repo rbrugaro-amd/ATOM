@@ -51,6 +51,9 @@ CASES = [
     (80, {"mixed_tile": True}),
     (80, {"mixed_tile": True, "peer_batch": 4}),
     (70, {"mixed_tile": True, "peer_batch": 7, "ug_early": True}),
+    (80, {"early_bufs": 3}),
+    (40, {"early_bufs": 3}),
+    (20, {"early_bufs": 3}),
 ]
 
 

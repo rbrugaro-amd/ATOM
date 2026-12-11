@@ -81,6 +81,7 @@ from atom.mono.device.ops import (
     ld_f32,
     pin_v,
     popcount,
+    ring_publish,
     row_sum,
     rsrc,
     st_dev,
@@ -601,6 +602,13 @@ def early_units(c, q, klen, ops, w8=False):
 
     units = [(i, g) for i in range(len(ops)) for g in range(G)]
     acc = [fx.Vector.filled(4, 0.0, fx.Float32)] * G
+    # ``early_bufs``: that many unit buffers in ``xl`` (as many as fit), so
+    # that many - 1 units' copies are in flight under a unit's MFMAs
+    # (``staged_copies_deep``); 2: ``gemv.staged_copies``, as it always was
+    unit_words = TG * xrow // 2
+    nbuf = min(c.get("early_bufs", 2), c.get("xl_words", 2 * unit_words) // unit_words)
+    if const_expr(nbuf > 2):
+        bufs = [c["xl"] + b * unit_words for b in range(nbuf)]
 
     def copy(u, buf):
         i, g = units[u]
@@ -616,8 +624,32 @@ def early_units(c, q, klen, ops, w8=False):
             lane, wave, buf, xrow, i, klen, rows(g), ops[i], acc[g], w8
         )
 
-    gemv.staged_copies(len(units), bufs, copy, multiply)
+    if const_expr(nbuf > 2):
+        counts = [gemv.dma_count(rows(g), width(i) * 2) for i, g in units]
+        staged_copies_deep(len(units), bufs, copy, multiply, counts)
+    else:
+        gemv.staged_copies(len(units), bufs, copy, multiply)
     return acc
+
+
+def staged_copies_deep(n, bufs, copy, compute, counts):
+    """``gemv.staged_copies`` with ``len(bufs) - 1`` units' copies in flight:
+    unit u + len(bufs) - 1 copied (LDS DMA, ``copy``) into the buffer unit
+    u - 1 freed, under unit u's ``compute``. Before unit u, a wave waits only
+    for its copies of units up to u (``ring_publish``: the later units' --
+    ``counts[v]`` vector-memory ops a wave each, issue order -- stay in
+    flight), then the barrier that also frees unit u - 1's buffer. The same
+    units in the same order: the same sums."""
+    nb = len(bufs)
+    issued = min(nb - 1, n)
+    for u in range_constexpr(issued):
+        copy(u, bufs[u % nb])
+    for u in range_constexpr(n):
+        ring_publish(sum(counts[u + 1 : issued]))
+        if const_expr(issued < n):
+            copy(issued, bufs[issued % nb])
+            issued += 1
+        compute(u, bufs[u % nb])
 
 
 # ---------------------------------------------------------------- route

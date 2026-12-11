@@ -371,6 +371,15 @@ DMA_RUN = 64 * DMA_PIECE  # bytes a wave's copy
 DMA_OFFSET_SPAN = 4096  # a buffer instruction's offset field: bytes 0 .. 4095
 
 
+def dma_count(rows, nbytes):
+    """The vector-memory ops ``dma_rows`` of ``rows`` rows of ``nbytes`` issues
+    a wave: its rows' share (every wave the same, the last row again past the
+    end) times a row's runs."""
+    wide = nbytes // DMA_RUN * DMA_RUN
+    runs = wide // DMA_RUN + (1 if nbytes > wide else 0)
+    return -(-rows // WAVES) * runs
+
+
 def dma_rows(
     r_src, wave, lane, rows, src_row_bytes, nbytes, lds, lds_row_words, aux=0, src_at=0
 ):

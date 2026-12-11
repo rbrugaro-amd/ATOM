@@ -125,6 +125,11 @@ class K2Build:
     # where its row is (``k2b.ug_tile``), instead of a second tile pass (MFMAs
     # and epilogue) for the peer-buffer rows; ``peer_batch`` sets its loads' depth
     mixed_tile: bool = field(default=False, metadata={"sym": "mt", "sym_omit": False})
+    # ``early_bufs``: the early GEMVs' (router, latent, shared gate/up) x
+    # staging past one token group keeps this many unit buffers (as many as
+    # ``xl`` holds), so all but one units' LDS DMA copies are in flight under a
+    # unit's MFMAs (``k2b.early_units``); 2: one copy ahead, as before
+    early_bufs: int = field(default=2, metadata={"sym": "eb", "sym_omit": 2})
 
 
 ABI = KernelAbi(
@@ -439,6 +444,8 @@ def build(key: K2Build):
             "peer_batch": key.peer_batch,
             "latq_batch": key.latq_batch,
             "mixed_tile": key.mixed_tile,
+            "early_bufs": key.early_bufs,
+            "xl_words": xl_words,
             "eps": key.eps,
             "out_eps": key.out_eps,
             "ln_eps": key.ln_eps,

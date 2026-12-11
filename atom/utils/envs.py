@@ -838,6 +838,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Bit-identical. Default off.
     "ATOM_K3_MONO_K2_MIXED_TILE": lambda: os.getenv("ATOM_K3_MONO_K2_MIXED_TILE", "0")
     == "1",
+    # Kimi-K3 mono K2, steps past 16 rows: the early GEMVs (router, latent
+    # down, shared gate/up) stage x through this many LDS buffers (as many as
+    # fit), keeping all but one units' DMA copies in flight under a unit's
+    # MFMAs. 2 (default): one copy ahead, as before. Bit-identical.
+    "ATOM_K3_MONO_K2_EARLY_BUFS": lambda: int(
+        os.getenv("ATOM_K3_MONO_K2_EARLY_BUFS", "2")
+    ),
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8
