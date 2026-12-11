@@ -1494,6 +1494,45 @@ def _owned_dcp_slots(
 # ---------------------------------------------------------------------------
 
 
+# Debug only, off by default. ATOM_DCP_TOPK_DUMP=<path prefix> saves, once per
+# rank, the local logits plane and local lengths of the first EAGER call whose
+# longest row reaches ATOM_DCP_TOPK_DUMP_MIN_LOCAL (default 65536) local tokens,
+# to <prefix>.rank<r>.pt ({"logits": [rows, longest] fp32, "lens": [rows] i32}).
+# It reads the lengths back to the host, so it skips a graph capture, and a
+# replayed decode step never reaches it. It feeds real indexer logits to a
+# decode top-k microbench.
+_TOPK_DUMP_DONE: set = set()
+
+
+def _maybe_dump_local_topk_inputs(local_logits, local_ctx, dcp_rank: int) -> None:
+    import os
+
+    prefix = os.environ.get("ATOM_DCP_TOPK_DUMP")
+    if not prefix or dcp_rank in _TOPK_DUMP_DONE:
+        return
+    if torch.cuda.is_current_stream_capturing():
+        return
+    lens = local_ctx[: local_logits.shape[0]].to(torch.int32)
+    longest = int(lens.max().item()) if lens.numel() else 0
+    if longest < int(os.environ.get("ATOM_DCP_TOPK_DUMP_MIN_LOCAL", "65536")):
+        return
+    _TOPK_DUMP_DONE.add(dcp_rank)
+    path = f"{prefix}.rank{dcp_rank}.pt"
+    torch.save(
+        {
+            "logits": local_logits[:, :longest].detach().cpu(),
+            "lens": lens.cpu(),
+        },
+        path,
+    )
+    logger.warning(
+        "ATOM_DCP_TOPK_DUMP: wrote %s (%d rows, longest %d)",
+        path,
+        lens.numel(),
+        longest,
+    )
+
+
 def dcp_decode_candidate_exchange_fused(
     attn_metadata,
     padded_q_fp8_decode_tokens: torch.Tensor,
@@ -1623,6 +1662,8 @@ def dcp_decode_candidate_exchange_fused(
                 max_seq_len=l_max,
             ),
         )
+
+    _maybe_dump_local_topk_inputs(local_logits, local_ctx, dcp_rank)
 
     # k_loc is the constant `topk_tokens`, never the live local length: the
     # exchanged size must be static for CUDAGraph. Short contexts therefore ship
