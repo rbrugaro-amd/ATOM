@@ -441,6 +441,9 @@ class BlockManager:
                 readable_midstep=state_runtime.transfer.readable_midstep,
                 decode_keep=state_runtime.transfer.decode_keep,
             )
+            if envs.ATOM_SCHED_DROP_SUPERSEDED_CKPT:
+                self.paged_state_checkpoints.chain_of = self.full_prompt_chain
+                self.paged_state_checkpoints.anchor_of = self.prompt_anchor_hash
         # The rolling state class: per-request slots plus a content index over
         # the free ones. A checkpoint IS a free slot whose content is still
         # valid, so it holds no capacity of its own and never blocks admission.
@@ -1017,6 +1020,15 @@ class BlockManager:
             for i in range(len(chain), n):
                 h = self._block_hash(seq, chain, i, h)
         return chain
+
+    def prompt_anchor_hash(self, seq: Sequence) -> int:
+        """The hash `seq`'s prompt-end anchor is filed under at
+        `checkpoint_end_pos`, -1 without one. A midstep anchor the forward's
+        grid snapped back is filed under its own hash
+        (`Sequence.checkpoint_anchor_hash`, set when that store is queued)."""
+        n = seq.checkpoint_end_pos // self.hash_block_size
+        chain = self.full_prompt_chain(seq)
+        return chain[n - 1] if 0 < n <= len(chain) else -1
 
     def clear_waiting_retention(self) -> None:
         self.kv.set_retention(None)
