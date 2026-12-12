@@ -313,6 +313,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFIX_CACHE_PROTECTED_RATIO": lambda: float(
         os.getenv("ATOM_PREFIX_CACHE_PROTECTED_RATIO", "0.5")
     ),
+    # Floor each prompt-end state checkpoint (the anchor the next turn resumes
+    # from) onto the offload tier's chunk grid, as the joint load does. The
+    # LMCache MP native-state tier stores a boundary only on that grid, so an
+    # off-grid anchor never reaches the CPU tier. Read through `multi` too
+    # (`Scheduler._tier_chunk_tokens`). Off by default.
+    "ATOM_SCHED_ANCHOR_TIER_CHUNK": lambda: _flag_env(
+        "ATOM_SCHED_ANCHOR_TIER_CHUNK", "0"
+    ),
     # DeepSeek-V4 bounded replay: when the compressed history hits further than
     # the nearest state checkpoint by more than the window's receptive field,
     # keep the whole hit and recompute only that field (W + (L-1)(W-1) tokens)

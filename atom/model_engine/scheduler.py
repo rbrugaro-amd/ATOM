@@ -1254,6 +1254,44 @@ class Scheduler:
         bind_block_manager = getattr(self.kv_connector, "bind_block_manager", None)
         if callable(bind_block_manager):
             bind_block_manager(self.block_manager)
+        if (
+            envs.ATOM_SCHED_ANCHOR_TIER_CHUNK
+            and self.block_manager is not None
+            and self._connector_flag("is_offload")
+        ):
+            # The offload shells (`LMCacheMPConnectorScheduler`,
+            # `LMCacheOffloadConnectorScheduler`) inherit `chunk_size = 0` from
+            # the base; the tier's chunk lives on the implementation behind
+            # `_impl`, bound just above. Under `multi` (a P/D producer with an
+            # offload tier) the composite's `chunk_size` forwards to that shell
+            # and so reads 0 too: `_tier_chunk_tokens` looks behind both.
+            tier_chunk = self._tier_chunk_tokens(self.kv_connector)
+            if self.block_manager.align_anchor_to_tier_chunk(tier_chunk):
+                logger.info(
+                    "prompt-end checkpoints floored to the CPU tier's %d-token "
+                    "chunk (ATOM_SCHED_ANCHOR_TIER_CHUNK)",
+                    tier_chunk,
+                )
+            elif (
+                tier_chunk > 0 and self.block_manager.hash_block_size % tier_chunk == 0
+            ):
+                # E.g. block 128 under DCP 8: a 1,024-token hash block against
+                # LMCache's 1,024-token chunk. Every anchor is a hash-block
+                # boundary, so it is on the tier's grid already.
+                logger.info(
+                    "ATOM_SCHED_ANCHOR_TIER_CHUNK: the tier's %d-token chunk "
+                    "divides the %d-token hash block; anchors are on its grid "
+                    "already",
+                    tier_chunk,
+                    self.block_manager.hash_block_size,
+                )
+            else:
+                logger.warning(
+                    "ATOM_SCHED_ANCHOR_TIER_CHUNK: the connector reports no tier "
+                    "chunk coarser than the hash block (%d tokens); anchors stay "
+                    "where they are",
+                    tier_chunk,
+                )
 
         from atom.distributed.kv_events import (
             EventPublisher as _EventPublisher,
@@ -6701,6 +6739,36 @@ class Scheduler:
 
     def _connector_flag(self, name: str) -> bool:
         return bool(getattr(self.kv_connector, name, False))
+
+    @staticmethod
+    def _tier_chunk_tokens(connector) -> int:
+        """The offload tier's chunk in tokens, or 0 (`ATOM_SCHED_ANCHOR_TIER_CHUNK`).
+
+        Read off the connector itself, then off the implementation behind an
+        offload shell's `_impl`. A `multi` composite forwards `chunk_size` to
+        its offload sub, which is such a shell, so its sub (`_prefetch_tier`)
+        is unwrapped the same way. The first non-zero answer wins.
+        """
+
+        def chunk_of(conn) -> int:
+            if conn is None:
+                return 0
+            for obj in (conn, getattr(conn, "_impl", None)):
+                try:
+                    chunk = int(getattr(obj, "chunk_size", 0) or 0)
+                except (TypeError, ValueError):
+                    chunk = 0
+                if chunk > 0:
+                    return chunk
+            return 0
+
+        chunk = chunk_of(connector)
+        if chunk:
+            return chunk
+        prefetch_tier = getattr(connector, "_prefetch_tier", None)
+        if callable(prefetch_tier):
+            return chunk_of(prefetch_tier())
+        return 0
 
     @staticmethod
     def _has_req_id(req_ids: list, seq_id) -> bool:
