@@ -4,7 +4,7 @@
 import array
 import logging
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from itertools import islice
 from math import inf, isinf
@@ -987,6 +987,39 @@ class BlockManager:
             cached = (seed, self._adopt_shipped_chain(seq))
             self._prompt_hash_chains[seq] = cached
         return cached[1]
+
+    def set_waiting_retention(self, waiting: Iterable[Sequence]) -> int:
+        """Name the cached content the waiting queue will claim, in queue order
+        (`BlockPool.set_retention`; `ATOM_SCHED_RETAIN_WAITING_PREFIX`).
+
+        Each request's full prompt-block chain, ranked by its place in
+        `waiting` (0 = head); a hash two requests share keeps the earlier rank.
+        The chain is the one admission walks (`_prompt_hashes`), completed here
+        for a request that has not been walked yet, so it is hashed once
+        either way. Returns how many hashes are named.
+        """
+        rank_of: dict[int, int] = {}
+        for rank, seq in enumerate(waiting):
+            for h in self.full_prompt_chain(seq):
+                if h not in rank_of:
+                    rank_of[h] = rank
+        self.kv.set_retention(rank_of)
+        return len(rank_of)
+
+    def full_prompt_chain(self, seq: Sequence) -> list[int]:
+        """`seq`'s prompt-block hash chain over every full prompt block: the
+        chain admission walks (`_prompt_hashes`), completed where no walk has
+        reached yet. Hashed once per block either way."""
+        chain = self._prompt_hashes(seq)
+        n = full_prompt_blocks(seq, self.hash_block_size)
+        if len(chain) < n:
+            h = chain[-1] if chain else seq.cache_seed
+            for i in range(len(chain), n):
+                h = self._block_hash(seq, chain, i, h)
+        return chain
+
+    def clear_waiting_retention(self) -> None:
+        self.kv.set_retention(None)
 
     def _adopt_shipped_chain(self, seq: Sequence) -> list[int]:
         """The frontend's chain for `seq` (consumed), or `[]` to hash here.
