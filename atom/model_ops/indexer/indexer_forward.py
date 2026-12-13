@@ -29,6 +29,7 @@ from atom.model_ops.dcp_ops import (
     triton_filter_and_convert_dcp_index_prefill,
 )
 from atom.model_ops.sparse_indexer_fp4 import FP4_QUANT_BLOCK_SIZE, fp4_q_scale_shape
+from atom.utils import envs
 from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.forward_context import get_forward_context
 from atom.utils.tbo.ubatching import tbo_active
@@ -515,7 +516,11 @@ def _dcp_prefill_exchange(
 def _exchange_stream(stream):
     """Use an eligible DCP prefill's side stream outside graph capture and TBO.
     The caller excludes decode, DCP=1, packed passes and absent streams."""
-    if torch.cuda.is_current_stream_capturing() or tbo_active():
+    if (
+        torch.cuda.is_current_stream_capturing()
+        or tbo_active()
+        or not envs.ATOM_DCP_INDEX_EXCHANGE_STREAM
+    ):
         return None
     return stream
 
