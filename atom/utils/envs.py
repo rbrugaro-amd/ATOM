@@ -1367,6 +1367,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_GRAPH_SIDE_STREAMS": lambda: _flag_env(
         "ATOM_GRAPH_SIDE_STREAMS", _graph_side_streams_default()
     ),
+    # A DCP prefill's indexer top-k exchange (an all-gather) on the shared alt stream,
+    # overlapping the q path. 0 keeps it on the current stream, so no collective
+    # runs on a second stream concurrently with the main stream's.
+    "ATOM_DCP_INDEX_EXCHANGE_STREAM": lambda: _flag_env(
+        "ATOM_DCP_INDEX_EXCHANGE_STREAM", "1"
+    ),
     # Dual-stream MoE only when num_tokens <= threshold; 0 disables dual-stream registration.
     "ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD": lambda: int(
         os.getenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "1024")
