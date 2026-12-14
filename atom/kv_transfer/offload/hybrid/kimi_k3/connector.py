@@ -153,9 +153,6 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         self._store_failed_no_tier: set[StateStoreOperationId] = set()
         # Touch verdicts since the last `get_finished`.
         self._touch_verdicts: dict[StateTouchId, TouchResult] = {}
-        # Release verdicts (OFFLOAD_STATE_SUPERSEDE) since the last `get_finished`.
-        self._release_verdicts: dict[StateReleaseId, bool] = {}
-        self._warned_release_failure = False
         # Only the first touch whose codec call raised is logged.
         self._warned_touch_failure = False
 
@@ -691,6 +688,16 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
                 )
             )
 
+    # A release that raised on this worker has been warned about.
+    _warned_release_failure = False
+
+    @property
+    def _release_verdicts(self) -> dict:
+        """Release verdicts (OFFLOAD_STATE_SUPERSEDE) since the last
+        `get_finished`. Created on first use, so workers assembled without
+        `__init__` (test doubles) carry it too."""
+        return self.__dict__.setdefault("_release_verdicts_by_id", {})
+
     def _emit_touch_verdicts(self, out) -> None:
         """Two completions per touch since the last call: still resident, and
         refreshed (GONE counts as refreshed: nothing was left unrefreshed).
@@ -699,7 +706,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             out.connector_completions.add(
                 ConnectorCompletion(STATE_RELEASE_CHANNEL, release_id, freed)
             )
-        self._release_verdicts = {}
+        self._release_verdicts.clear()
         for touch_id, result in self._touch_verdicts.items():
             out.connector_completions.add(
                 ConnectorCompletion(
@@ -766,6 +773,12 @@ class KimiK3StateScheduling(StateOffloadFace):
     Inherits `StateOffloadFace` so routing can select it with `isinstance`
     rather than probing for a method the delegating shell defines on every
     layout (see `StateOffloadFace` and the shell's `has_state_tier`)."""
+
+    # OFFLOAD_STATE_SUPERSEDE release reports (set again in `__init__`).
+    # Class defaults so a scheduler assembled without `__init__` (test
+    # doubles) reports zero instead of raising in its statistics.
+    _state_releases_freed = 0
+    _state_releases_missed = 0
 
     _supports_early_block_release = False
 
@@ -854,12 +867,15 @@ class KimiK3StateScheduling(StateOffloadFace):
 
     def get_statistics(self) -> dict[str, int]:
         # Touches that only confirmed presence, without refreshing the LRU.
-        return {
+        stats = {
             **super().get_statistics(),
             "state_touches_unrefreshed": self._state_touches_unrefreshed,
-            "state_releases_freed": self._state_releases_freed,
-            "state_releases_missed": self._state_releases_missed,
         }
+        # OFFLOAD_STATE_SUPERSEDE releases, once there are any.
+        if self._state_releases_freed or self._state_releases_missed:
+            stats["state_releases_freed"] = self._state_releases_freed
+            stats["state_releases_missed"] = self._state_releases_missed
+        return stats
 
     def build_connector_meta(self) -> LMCacheOffloadMetadata:
         self._refresh_save_stall()

@@ -2250,7 +2250,11 @@ class BlockManager:
         restore; tier loads record themselves in `request_load`). Only the
         OFFLOAD_STATE_SUPERSEDE bookkeeping reads it."""
         if self.state_offload is not None and hit_hash != -1:
-            self.state_offload.note_resumed(seq.id, hit_hash)
+            # `getattr`: an index without the supersede bookkeeping (a test
+            # double, the vLLM plugin's) has nothing to record.
+            note = getattr(self.state_offload, "note_resumed", None)
+            if note is not None:
+                note(seq.id, hit_hash)
 
     def _note_state_filed(
         self,
@@ -2286,7 +2290,9 @@ class BlockManager:
                     and not seq.checkpoint_demand_shared
                 )
             )
-        self.state_offload.note_filed(seq.id, h, grid=not own)
+        note = getattr(self.state_offload, "note_filed", None)
+        if note is not None:
+            note(seq.id, h, grid=not own)
 
     def allocate(self, seq: Sequence, num_cached_blocks: int = 0) -> bool:
         """Allocate blocks for `seq`. `num_cached_blocks` is the hit count
@@ -4289,7 +4295,9 @@ class BlockManager:
         if self.state_offload is not None:
             # The resume edge dies with the request; filed lineage does not
             # (a store lands after its owner has finished).
-            self.state_offload.forget_request(seq.id)
+            forget = getattr(self.state_offload, "forget_request", None)
+            if forget is not None:
+                forget(seq.id)
         # The block table is gone, so nothing of this seq is hashed any more.
         # Covers preemption too, which frees through here and re-prefills.
         seq.num_hashed_tokens = 0
