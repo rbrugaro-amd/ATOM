@@ -67,6 +67,7 @@ from atom.model_engine.compute_stream import (
     pool_fallback_stream,
 )
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
+from atom.model_engine.early_handoff import EarlyT0Notifier, final_chunk_rows
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
 from atom.model_engine.mixed_budget import max_schedulable_decode_bs
@@ -320,6 +321,10 @@ class TokenLocations(NamedTuple):
 
 
 class tokenIDProcessor:
+    # TP rank 0 under ATOM_PD_EARLY_T0_HANDOFF: sends each forward's
+    # final-chunk ids once on the host (`ModelRunner.bind_early_t0`).
+    early_t0: EarlyT0Notifier | None = None
+
     def __init__(
         self,
         runner: "ModelRunner",
@@ -581,12 +586,24 @@ class tokenIDProcessor:
 
         token_ids = self.recv_async_output(self.token_ids_cpu)
         logprobs = self.recv_logprobs()
+        early_rows = final_chunk_rows(batch) if self.early_t0 is not None else ()
         self.send_to_cpu_async(
             sampled_token_ids,
             self.token_ids_cpu,
             sync_event,
+            # Waited on by the notifier's thread too: a blocking-sync event
+            # lets that wait sleep instead of spinning a core.
+            copy_done=torch.cuda.Event(blocking=True) if early_rows else None,
             gpu_logprobs=sampled_logprobs,
         )
+        if early_rows:
+            cpu_tensor, copy_done, _ = self.token_ids_cpu[-1]
+            self.early_t0.submit(
+                [batch.req_ids[i] for i in early_rows],
+                early_rows,
+                cpu_tensor,
+                copy_done,
+            )
         token_id_dict = {}
         logprobs_map = None
         self.prev_req_ids = None
@@ -4749,6 +4766,33 @@ class ModelRunner:
             draft_token_ids=None,
             is_deferred_out=self.tokenID_processor.is_deferred_out,
         )
+
+    def bind_early_t0(self, output_addr: str) -> bool:
+        """`ATOM_PD_EARLY_T0_HANDOFF`, TP rank 0 (the one replying on
+        `output_addr`): send each forward's final-chunk ids to the engine as
+        soon as they are on the host (`EarlyT0Notifier`). Only on a deferred
+        P/D producer whose drafter, if any, never proposes (its handoff
+        carries no drafts) and whose model checks no served step before ids
+        leave (`_settle_outputs`). Whether it is on."""
+        proc = self.tokenID_processor
+        drafter = getattr(self, "drafter", None)
+        reason = None
+        if not (proc.is_pd_producer and proc.is_deferred_out):
+            reason = "not a P/D producer under deferred output"
+        elif proc.is_pipeline_parallel:
+            reason = "pipeline parallel"
+        elif drafter is not None and not drafter.context_kv_only:
+            reason = "the drafter proposes on the producer"
+        elif self._settle_outputs is not None:
+            reason = "the model settles its outputs before they leave"
+        if reason is not None:
+            logger.warning(
+                "ATOM_PD_EARLY_T0_HANDOFF is set but stays off on the runner: %s",
+                reason,
+            )
+            return False
+        proc.early_t0 = EarlyT0Notifier(output_addr)
+        return True
 
     def _step_profile(self) -> RunnerStepProfile | None:
         """TP rank 0's `ATOM_STEP_PROFILE` forward timer, None when off."""

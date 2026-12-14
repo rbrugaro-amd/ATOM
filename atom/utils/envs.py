@@ -296,6 +296,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PD_PRODUCER_DEFER_OUTPUT": lambda: _flag_env(
         "ATOM_PD_PRODUCER_DEFER_OUTPUT", "0"
     ),
+    # Deferred P/D producer (the above, or a paged producer), PP=1: 1 = TP rank
+    # 0 sends each forward's final-chunk ids to the engine once they are on
+    # the host, and the engine finishes the held handoff requests among them
+    # while the next forward runs, instead of with that forward's reply
+    # (`atom.model_engine.early_handoff`). Default 0.
+    "ATOM_PD_EARLY_T0_HANDOFF": lambda: _flag_env("ATOM_PD_EARLY_T0_HANDOFF", "0"),
     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),
