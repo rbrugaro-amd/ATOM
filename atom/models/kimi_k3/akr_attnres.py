@@ -191,6 +191,24 @@ def input_enabled() -> bool:
     return os.environ.get("ATOM_K3_AKR_ATTNRES_INPUT", "0") == "1"
 
 
+def input_fp8_enabled() -> bool:
+    """``ATOM_K3_AKR_ATTNRES_INPUT_FP8`` (default off): where the input site
+    folds a per-token FP8 quant for its consumer (the KDA in_proj), the fused
+    kernel writes the FP8 codes + per-row scale itself (amd_kernels
+    ``quant_out``, an overlay of the norm package) instead of a bf16 output
+    and a separate ``dynamic_per_token_scaled_quant`` launch (4-5 us at every
+    KDA layer)."""
+    return os.environ.get("ATOM_K3_AKR_ATTNRES_INPUT_FP8", "0") == "1"
+
+
+def _kernel_quant_out() -> bool:
+    try:
+        from amd_kernels.norm.allreduce_attnres_rmsnorm_h7168_ranks8 import host
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(getattr(host, "QUANT_OUT", False))
+
+
 class InputSite:
     """Layer ``layer``'s self-attention site fed by ``prev``'s deferred MoE
     partial. Bound on first use (collective); ``reason`` when it cannot."""
@@ -219,6 +237,20 @@ class InputSite:
             self.chain = chain
             self.site = site
             self.quant = site.out_quant_dtype
+            # The kernel's FP8 output is e4m3fn with a per-row fp32 scale.
+            self.quant_out = (
+                self.quant is not None
+                and input_fp8_enabled()
+                and self.quant == torch.float8_e4m3fn
+                and _kernel_quant_out()
+            )
+            if self.quant is not None and input_fp8_enabled() and not self.quant_out:
+                _log_once(
+                    "attnres-in-fp8-off",
+                    "Kimi-K3 fused AttnRes FP8 output off: needs e4m3fn and an "
+                    "amd_kernels with quant_out (quant dtype %s)",
+                    self.quant,
+                )
             closes = site.block_size is not None and (
                 site.layer_idx % site.block_size == 0
             )
@@ -290,6 +322,21 @@ class InputSite:
             self.eps,
             self.out_eps,
         )
+        quant_out = getattr(self, "quant_out", False)
+        if quant_out:
+            why = _lib().allreduce_attnres_rmsnorm_blocker(
+                self.comm, *args, quant_out=True
+            )
+            if why is None:
+                (codes, scale), pout = self.comm.allreduce_attnres_rmsnorm(
+                    *args, quant_out=True
+                )
+                _log_once(
+                    "attnres-in-fp8:on",
+                    "Kimi-K3 fused AttnRes writes the KDA in_proj's FP8 input "
+                    "(per-token quant in the same launch)",
+                )
+                return (codes, scale), (None if self.write_idx >= 0 else pout)
         why = _lib().allreduce_attnres_rmsnorm_blocker(self.comm, *args)
         if why is not None:
             # the partial still needs its all-reduce: the stock site on the sum
