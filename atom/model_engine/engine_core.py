@@ -161,6 +161,9 @@ class EngineCore:
     # `ATOM_PD_EARLY_T0_HANDOFF`: the early final-chunk ids of a deferred P/D
     # producer, until their held requests finish (`EarlyT0Handoff`). None off.
     _early_t0: EarlyT0Handoff | None = None
+    # `ATOM_PD_EARLY_T0_REGISTER`: early-finished sources go to the workers at
+    # once (`_register_early_saves`), not with the next step's metadata.
+    _early_register = False
     # Objects called around every step: `before_schedule()` ahead of
     # `schedule()`, `on_forward_done(seconds)` after a real forward or a DP
     # dummy forward (`atom.kv_transfer.engine_step_hooks`). None by default.
@@ -399,6 +402,15 @@ class EngineCore:
             return
         self._early_t0 = EarlyT0Handoff(self.label)
         self.runner_mgr.on_early_output = self._on_early_t0
+        if envs.ATOM_PD_EARLY_T0_REGISTER:
+            if self.runner_mgr.early_saves_reach_every_worker():
+                self._early_register = True
+            else:
+                logger.warning(
+                    "%s: ATOM_PD_EARLY_T0_REGISTER is set but stays off: a TP "
+                    "rank has no side channel (TP ranks on another node)",
+                    self.label,
+                )
         logger.info(
             "%s: ATOM_PD_EARLY_T0_HANDOFF on: held handoff requests finish as "
             "soon as their T0 is on the host",
@@ -416,6 +428,19 @@ class EngineCore:
         out = self._early_t0.take(self.scheduler)
         if out is not None:
             self._postprocess((), out, None, early_t0=True)
+
+    def _register_early_saves(self, finished) -> None:
+        """Hand the workers the sources of requests the early T0 finished,
+        over the side channel each reads during a forward, so D's write
+        request finds them registered. Taken out of the next metadata."""
+        connector = getattr(self.scheduler, "kv_connector", None)
+        take = getattr(connector, "take_early_saves", None)
+        if not callable(take):
+            return
+        entries = take([seq.id for seq in finished])
+        if entries:
+            self.runner_mgr.send_early_saves(entries)
+            self._early_t0.registered += len(entries)
 
     def _init_prefill_delayer(self, config: Config, cpu_group=None):
         if (
@@ -970,6 +995,8 @@ class EngineCore:
         if early is not None:
             if early_t0:
                 early.note_finished(fwd_out, finished_seqs)
+                if finished_seqs and getattr(self, "_early_register", False):
+                    self._register_early_saves(finished_seqs)
             else:
                 # Ids that arrived before this reply held their request.
                 self._finish_early_t0()

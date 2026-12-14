@@ -302,6 +302,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # while the next forward runs, instead of with that forward's reply
     # (`atom.model_engine.early_handoff`). Default 0.
     "ATOM_PD_EARLY_T0_HANDOFF": lambda: _flag_env("ATOM_PD_EARLY_T0_HANDOFF", "0"),
+    # With ATOM_PD_EARLY_T0_HANDOFF (local TP ranks, Mooncake legacy relay, no
+    # ATOM_PD_SEND_PROCESS): 1 = an early-finished request's source blocks and
+    # state slot also reach every worker at once, over a side channel each
+    # worker reads while it runs a forward, instead of with the next
+    # scheduling pass's connector metadata, so D's write request does not
+    # wait for them (`_wait_for_prefill_data`). Default 0.
+    "ATOM_PD_EARLY_T0_REGISTER": lambda: _flag_env("ATOM_PD_EARLY_T0_REGISTER", "0"),
     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),
