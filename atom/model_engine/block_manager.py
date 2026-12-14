@@ -136,6 +136,9 @@ class JointBoundaryDecision:
     state_from_hbm: bool = False
     state_floor: int = 0
     skip_reason: str | None = None
+    # On a `no_rung_above_hbm` skip: how far the tier's KV reaches, in tokens,
+    # on the hash grid and at most the last matchable block. 0 otherwise.
+    tier_reach_tokens: int = 0
 
     @property
     def rebuilds_state(self) -> bool:
@@ -542,6 +545,9 @@ class BlockManager:
         self.state_gate_lost_boundary = 0
         # Why the rest got none, keyed by the gate that stopped them.
         self.joint_skips: dict[str, int] = {}
+        # ATOM_TIER_LOOKUP_LOG: one `[TIER-LOOKUP]` line per committed
+        # admission, so a run can count its tier misses by reason per request.
+        self.tier_lookup_log: bool = envs.ATOM_TIER_LOOKUP_LOG
         # The LMCache chunk size in tokens, read where the config is rather than
         # off the connector object.
         self._joint_chunk_tokens = 0
@@ -1231,7 +1237,7 @@ class BlockManager:
         if state_rebuilt:
             candidate = rebuilt
         if candidate <= hbm_boundary:
-            return self._no_joint("no_rung_above_hbm")
+            return self._no_joint("no_rung_above_hbm", tier_reach_tokens=cap * hbs)
         tokens = candidate * hbs
         h = chain[candidate - 1]
         # Cannot fail given the two premises above; kept as their assertion.
@@ -1308,13 +1314,15 @@ class BlockManager:
         return tokens // hbs
 
     @staticmethod
-    def _no_joint(reason: str) -> JointBoundaryDecision:
+    def _no_joint(reason: str, tier_reach_tokens: int = 0) -> JointBoundaryDecision:
         """The empty decision, naming why no joint boundary was found.
         Every reason is counted at commit time, including "this build is not
         even trying", because a silent zero is indistinguishable from a feature
         that ran and found nothing.
         """
-        return JointBoundaryDecision(skip_reason=reason)
+        return JointBoundaryDecision(
+            skip_reason=reason, tier_reach_tokens=tier_reach_tokens
+        )
 
     def _commit_joint_boundary(
         self, seq: Sequence, decision: JointBoundaryDecision
@@ -1889,7 +1897,52 @@ class BlockManager:
             ):
                 return False
             self._commit_joint_boundary(seq, decision)
+            if self.tier_lookup_log:
+                self._log_tier_lookup(seq, decision, probe)
         return True
+
+    def _log_tier_lookup(
+        self, seq: Sequence, decision: JointBoundaryDecision, probe: AdmissionProbe
+    ) -> None:
+        """`ATOM_TIER_LOOKUP_LOG`: one line per committed admission.
+
+        `hbm` is the gated HBM hit the prefill starts from without a load,
+        `compressed` the HBM KV prefix before the state gate, `lmc` the tier's
+        KV reach (`kv_prefix_tokens`, 0 when the lookup found nothing or was not
+        asked), `outcome` `joint` or the `_joint_kv_boundary` skip reason. A
+        `lmcache_within_hbm` with `lmc` 0 and `hbm` 0 is a KV-tier miss; a
+        `no_rung_above_hbm` is KV in the tier with no state image on a boundary
+        both can serve (`reach` is how far that KV goes). `anchor`, `demand` and
+        `tier_demand` are the checkpoint placements this admission asked for.
+        """
+        hbs = self.hash_block_size
+        joint = decision.skip_reason is None
+        logger.info(
+            "[TIER-LOOKUP] seq=%s prompt=%d hbm=%d compressed=%d lmc=%d "
+            "outcome=%s boundary=%d state=%s reach=%d anchor=%d demand=%d "
+            "tier_demand=%d",
+            seq.id,
+            seq.num_prompt_tokens,
+            max(0, probe.num_cached_blocks) * hbs,
+            int(getattr(seq, "num_compressed_hit_blocks", 0) or 0) * hbs,
+            int(seq.offload_joint.kv_prefix_tokens or 0),
+            "joint" if joint else decision.skip_reason,
+            decision.boundary_tokens if joint else 0,
+            (
+                "-"
+                if not joint
+                else (
+                    "rebuilt"
+                    if decision.rebuilds_state
+                    else "hbm" if decision.state_from_hbm else "tier"
+                )
+            ),
+            decision.tier_reach_tokens,
+            seq.checkpoint_end_pos,
+            seq.checkpoint_demand_pos,
+            int(getattr(seq, "checkpoint_demand_shared", False))
+            * seq.checkpoint_demand_pos,
+        )
 
     def _resume_hash_off_hbm(
         self,

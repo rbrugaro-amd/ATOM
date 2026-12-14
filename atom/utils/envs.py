@@ -330,6 +330,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_DROP_SUPERSEDED_CKPT": lambda: _flag_env(
         "ATOM_SCHED_DROP_SUPERSEDED_CKPT", "0"
     ),
+    # One INFO `[TIER-LOOKUP]` line per prefill admission: HBM hit, LMCache
+    # reach, the joint boundary or why there is none. Off by default.
+    "ATOM_TIER_LOOKUP_LOG": lambda: _flag_env("ATOM_TIER_LOOKUP_LOG", "0"),
     # DeepSeek-V4 bounded replay: when the compressed history hits further than
     # the nearest state checkpoint by more than the window's receptive field,
     # keep the whole hit and recompute only that field (W + (L-1)(W-1) tokens)
