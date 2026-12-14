@@ -357,6 +357,14 @@ class MultiConnector(KVConnectorBase):
             )
         self._state_tier = tiers[0]._state_tier if tiers else None
 
+    def cache_saved_prefills(self, entries: dict) -> None:
+        """Source registrations taken beside a forward
+        (`ATOM_PD_EARLY_T0_REGISTER`): to the sub that serves sends."""
+        for c in self._connectors:
+            cache = getattr(c, "cache_saved_prefills", None)
+            if callable(cache):
+                cache(entries)
+
     def start_load_kv(self, metadata: ConnectorMetadata) -> None:
         metas = getattr(metadata, "metas", None)
         if metas is None:
@@ -736,6 +744,14 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         return MultiConnectorMetadata(
             metas=[c.build_connector_meta() for c in self._connectors]
         )
+
+    def take_early_saves(self, req_ids) -> dict:
+        taken = {}
+        for c in self._connectors:
+            take = getattr(c, "take_early_saves", None)
+            if callable(take):
+                taken.update(take(req_ids))
+        return taken
 
     def build_load_meta(self) -> MultiConnectorMetadata:
         """The offload tier's queued loads alone (its `build_load_meta`); the
