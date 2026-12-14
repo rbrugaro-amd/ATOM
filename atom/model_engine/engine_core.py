@@ -966,7 +966,7 @@ class EngineCore:
                 prof.finished += len(finished_seqs)
             self._release_request_resources(finished_seqs)
             self.output_queue.put_nowait(finished_seqs)
-        early = self._early_t0
+        early = getattr(self, "_early_t0", None)
         if early is not None:
             if early_t0:
                 early.note_finished(fwd_out, finished_seqs)
