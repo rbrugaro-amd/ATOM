@@ -723,6 +723,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STATE_CHECKPOINT_DEMAND": lambda: (
         os.getenv("ATOM_STATE_CHECKPOINT_DEMAND", "1") == "1"
     ),
+    # How the GDN/KDA `num_accepted_tokens` row (num_bonus + 1 per request, 1
+    # elsewhere) reaches the GPU each spec-decode step, kept as the raw string.
+    # Unset or "1": one non-blocking pageable copy (#2590, upstream default).
+    # "blocking": one blocking whole-row copy; the PP8 P/D DP16 decode ran it
+    # (at C128 on ROCm 7.2.4 the non-blocking copy collapsed DSpark acceptance
+    # ~20 min in, 3.0 -> 1.5 toks/fwd). "0": reset plus one blocking scalar
+    # store per request (the pre-#2590 path). Read once, when gdn_attn is
+    # imported.
+    "ATOM_K3_NUM_ACC_ASYNC": lambda: os.getenv("ATOM_K3_NUM_ACC_ASYNC", ""),
     # Tokens kept between the prompt-end state checkpoint and the prompt end,
     # at least; the backend's own successor room still applies when it is
     # larger. A chat template rewrites the tail of an assistant turn when the

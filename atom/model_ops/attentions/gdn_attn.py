@@ -86,6 +86,10 @@ def _log_no_decode_checkpoints() -> None:
         "beyond conv and SSM that a decode boundary's image does not rebuild."
     )
 
+# How `prepare_num_accepted_tokens` publishes the row (ATOM_K3_NUM_ACC_ASYNC,
+# read once): unset/"1" = one non-blocking copy (upstream), "blocking" = one
+# blocking copy, "0" = reset plus per-request stores. See the envs entry.
+_NUM_ACC_ASYNC = envs.ATOM_K3_NUM_ACC_ASYNC
 
 _GDN_SSM_DTYPES = {
     "fp32": torch.float32,
@@ -1605,6 +1609,15 @@ class GDNStateMixin(PoolRowsMixin):
         `CpuGpuBuffer` is not used: its GPU half would be per PP ring slot,
         while this destination is one tensor shared by every slot.
         """
+        if _NUM_ACC_ASYNC == "0":
+            # ATOM_K3_NUM_ACC_ASYNC=0: reset plus one blocking scalar store
+            # per request (the pre-#2590 path Kimi-K3 C1 was verified with).
+            self.num_accepted_tokens.fill_(1)
+            if self.model_runner.tokenID_processor.num_bonus is None:
+                return
+            for idx, nb in enumerate(self.model_runner.tokenID_processor.num_bonus):
+                self.num_accepted_tokens[idx] = nb + 1
+            return
         num_bonus = self.model_runner.tokenID_processor.num_bonus
         if num_bonus is None:
             self.num_accepted_tokens.fill_(1)
@@ -1612,6 +1625,14 @@ class GDNStateMixin(PoolRowsMixin):
         num_bonus = np.asarray(num_bonus, dtype=np.int32)
         host = np.ones(self.num_accepted_tokens.shape, dtype=np.int32)
         host[: num_bonus.shape[0]] = num_bonus + 1
+        if _NUM_ACC_ASYNC == "blocking":
+            # ATOM_K3_NUM_ACC_ASYNC=blocking: one blocking copy. With the
+            # non-blocking one, Kimi-K3 DSpark acceptance collapsed ~20 min
+            # into a PP8 P/D C128 run on ROCm 7.2.4 (3.0 -> 1.5 toks/fwd), i.e.
+            # the pageable source was read after it was gone or rewritten.
+            self.num_accepted_tokens.copy_(torch.from_numpy(host), non_blocking=False)
+            return
+        # Default (unset, or "1"): #2590's non-blocking copy.
         self.num_accepted_tokens.copy_(torch.from_numpy(host), non_blocking=True)
 
     def prepare_gdn_metadata(
