@@ -64,6 +64,15 @@ class EarlyT0Output:
     t_ready: float = 0.0
 
 
+@dataclass
+class EarlySaves:
+    """Source registrations of early-finished handoff requests
+    (`ATOM_PD_EARLY_T0_REGISTER`), sent to every worker's side channel:
+    `{req_id: {"block_ids", "swa_block_ids", "slot_index"}}`."""
+
+    entries: dict
+
+
 def final_chunk_rows(batch) -> list[int]:
     """The rows of `batch` whose prompt prefill ends in it (prefill rows only:
     a mixed batch pads `is_final_chunk` for its decode rows)."""
@@ -192,6 +201,9 @@ class EarlyT0Handoff:
         self.step = 0
         self.stats = EarlyT0Stats()
         self.total_early = 0
+        # Sources handed to the workers beside a forward
+        # (`ATOM_PD_EARLY_T0_REGISTER`), in all.
+        self.registered = 0
         self._log_at = time.monotonic() + EARLY_T0_LOG_INTERVAL_S
 
     def add(self, msg: EarlyT0Output) -> None:
@@ -279,7 +291,7 @@ class EarlyT0Handoff:
             f"[PD-EARLY-T0] last {EARLY_T0_LOG_INTERVAL_S:.0f}s: early={s.early} "
             f"(total {self.total_early}) t0_ready->queued_ms mean={mean:.1f} "
             f"p50={p50:.1f} p99={p99:.1f} max={mx:.1f} dropped={s.dropped} "
-            f"msgs={s.messages}"
+            f"msgs={s.messages} registered_total={self.registered}"
         )
         logger.info("%s: %s", self.label, line)
         return line

@@ -46,7 +46,7 @@ from atom.model_engine.collective_rpc import (
     checked_timeout,
     is_plain_rpc_value,
 )
-from atom.model_engine.early_handoff import EarlyT0Output
+from atom.model_engine.early_handoff import EarlySaves, EarlyT0Output
 from atom.process_env import (
     gpu_worker_env,
     scoped_env,
@@ -278,7 +278,10 @@ class AsyncIOProc:
                 try:
                     with self._kv_meta_lock:
                         for runner in self.runners:
-                            runner.process_kvconnector_output(meta)
+                            if isinstance(meta, EarlySaves):
+                                runner.register_early_saves(meta.entries)
+                            else:
+                                runner.process_kvconnector_output(meta)
                 except BaseException as exc:  # noqa: BLE001 - raised by busy_loop
                     self._side_kv_error = exc
                     return
@@ -553,7 +556,10 @@ class AsyncIOProcManager:
         # A channel each worker reads while it runs a forward. Local workers
         # only: a remote rank takes every call through the broadcast queue.
         side_kv_addrs = [None] * self.local_proc_num
-        if envs.ATOM_OFFLOAD_MIDFORWARD_LOAD and not n_remote:
+        if not n_remote and (
+            envs.ATOM_OFFLOAD_MIDFORWARD_LOAD
+            or (envs.ATOM_PD_EARLY_T0_HANDOFF and envs.ATOM_PD_EARLY_T0_REGISTER)
+        ):
             side_kv_addrs = [get_open_zmq_ipc_path() for _ in side_kv_addrs]
 
         for i in range(self.local_proc_num):
@@ -1065,6 +1071,20 @@ class AsyncIOProcManager:
         """Hand KV connector metadata to every worker's side channel, which a
         worker reads while it runs a forward (`AsyncIOProc.recv_side_kv`)."""
         payload = pickle.dumps(meta)
+        for sock in self.side_kv_sockets:
+            sock.send(payload)
+
+    def early_saves_reach_every_worker(self) -> bool:
+        """Whether every TP rank reads a side channel (`send_early_saves`)."""
+        return bool(self.side_kv_sockets) and len(self.side_kv_sockets) == getattr(
+            self, "proc_num", len(self.side_kv_sockets)
+        )
+
+    def send_early_saves(self, entries: dict) -> None:
+        """`ATOM_PD_EARLY_T0_REGISTER`: source registrations to every worker's
+        side channel, which it reads while it runs a forward
+        (`ModelRunner.register_early_saves`)."""
+        payload = pickle.dumps(EarlySaves(entries))
         for sock in self.side_kv_sockets:
             sock.send(payload)
 

@@ -4794,6 +4794,32 @@ class ModelRunner:
         proc.early_t0 = EarlyT0Notifier(output_addr)
         return True
 
+    def register_early_saves(self, entries: dict) -> None:
+        """`ATOM_PD_EARLY_T0_REGISTER`, on the side-channel thread while this
+        worker may be inside the next forward: make early-finished requests'
+        sources sendable now (`cache_saved_prefills`, what the next metadata's
+        `reqs_to_save` would have done).
+
+        A source is registered only once the forward that ran its final chunk
+        has ended on the GPU (its `_final_chunk_ready` event, recorded after
+        everything that forward writes, sampling's commits included), so a
+        send never reads a block or state slot that forward still writes. An
+        event already dropped (rare: dropped one forward after the request's
+        release) falls back to a device-wide wait."""
+        ready = self._final_chunk_ready or {}
+        fallback = False
+        for req_id in entries:
+            event = ready.get(req_id)
+            if event is None:
+                fallback = True
+            else:
+                event.synchronize()
+        if fallback:
+            torch.cuda.synchronize(self.device)
+        connector = get_kvconnector()
+        if connector is not None:
+            connector.cache_saved_prefills(entries)
+
     def _step_profile(self) -> RunnerStepProfile | None:
         """TP rank 0's `ATOM_STEP_PROFILE` forward timer, None when off."""
         prof = getattr(self, "_step_prof", False)
