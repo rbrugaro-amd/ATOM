@@ -1045,3 +1045,29 @@ class TestRerankCheckpoints:
         c.rerank_checkpoints(seq)
 
         assert next(reversed(c.store._lru)) == c.store.lookup(11)
+
+
+@pytest.mark.parametrize("demote", [False, True])
+def test_demote_first_restore_spends_a_read_anchor_first(monkeypatch, demote):
+    """ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE: an image's first restore
+    puts it at the cold end of the LRU (evicted first); unset keeps upstream's
+    refresh to the warm end. A second restore always refreshes it."""
+    from atom.utils import envs
+
+    monkeypatch.setattr(
+        envs, "ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE", demote, raising=False
+    )
+    pool, store = make_store(num_units=9)
+    first_id, _ = ready(store, 101)
+    second_id, _ = ready(store, 202)
+    third_id, _ = ready(store, 303)
+    assert store.begin_restore(303, dst_slot=4) is not None
+    store.take_restore_ops()
+    store.complete_inflight()
+    order = list(store._lru)
+    if demote:
+        assert order[0] == third_id
+    else:
+        assert order[-1] == third_id
+    assert store.begin_restore(303, dst_slot=5) is not None
+    assert list(store._lru)[-1] == third_id
