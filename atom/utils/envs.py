@@ -309,6 +309,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # scheduling pass's connector metadata, so D's write request does not
     # wait for them (`_wait_for_prefill_data`). Default 0.
     "ATOM_PD_EARLY_T0_REGISTER": lambda: _flag_env("ATOM_PD_EARLY_T0_REGISTER", "0"),
+    # GPU memory (GiB) held back from the KV cache budget, for allocations made
+    # after KV sizing (RCCL per-queue scratch under HSA_NO_SCRATCH_RECLAIM=1).
+    "ATOM_KV_EXTRA_RESERVE_GB": lambda: float(os.getenv("ATOM_KV_EXTRA_RESERVE_GB", "0")),
     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),

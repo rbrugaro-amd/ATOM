@@ -1391,9 +1391,9 @@ class ModelRunner:
 
     def _kv_budget_extra_reserve(self, total_bytes: int) -> int:
         """Extra GPU bytes to hold back from the KV cache budget beyond the
-        base overhead. Base runner reserves nothing; override point for
-        setups that share the GPU with another process."""
-        return 0
+        base overhead: `ATOM_KV_EXTRA_RESERVE_GB` (default 0); override point
+        for setups that share the GPU with another process."""
+        return int(envs.ATOM_KV_EXTRA_RESERVE_GB * (1 << 30))
 
     def _setup_device_and_distributed(self, rank: int, config: Config):
         self.device = init_model_env(config, rank)
