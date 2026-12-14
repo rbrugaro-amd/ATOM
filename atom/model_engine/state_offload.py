@@ -211,6 +211,16 @@ class StateOffloadIndex:
         self.supersede_skipped_busy = 0
         self.supersede_withdrawn = 0
         self.releases_published = 0
+        # OFFLOAD_STATE_SUPERSEDE_LAG: release one image later. A superseded
+        # predecessor is held under its successor and released only when the
+        # successor is superseded in turn, so every chain keeps its last TWO
+        # images. The older one is what a fork from the previous turn's prompt
+        # end (a subagent) and a next turn that rewrites the tail of the
+        # previous prompt resume from; R13h-b1 lost both to the immediate
+        # release. successor hash -> (held predecessor, its req_id).
+        self.supersede_lag = envs.OFFLOAD_STATE_SUPERSEDE_LAG
+        self._lag_held: OrderedDict[int, tuple[int, object]] = OrderedDict()
+        self.supersede_lag_held = 0
         if self.supersede_mode:
             logger.info(
                 "state offload: OFFLOAD_STATE_SUPERSEDE=%d -- a request's new "
@@ -601,12 +611,31 @@ class StateOffloadIndex:
                         self._supersede_on_store.popitem(last=False)
                     continue
                 if self._may_supersede(pred, req_id):
-                    self._release(pred)
+                    self._supersede(pred, h, req_id)
         late = self._supersede_on_store.pop(h, None)
         if late is not None:
             succ, req_id = late
             if succ in self.hashes and self._may_supersede(h, req_id):
-                self._release(h)
+                self._supersede(h, succ, req_id)
+
+    def _supersede(self, pred: int, succ: int, req_id) -> None:
+        """Release `pred`, superseded by `succ` -- now, or under
+        OFFLOAD_STATE_SUPERSEDE_LAG once `succ` is superseded in turn. The
+        held image is re-checked then: a request that resumed from it in the
+        meantime (a fork) makes it shared, and it stays."""
+        if not self.supersede_lag:
+            self._release(pred)
+            return
+        older = self._lag_held.pop(pred, None)
+        if older is not None:
+            o, o_req = older
+            if self._may_supersede(o, o_req):
+                self._release(o)
+        self._lag_held.pop(succ, None)
+        self._lag_held[succ] = (pred, req_id)
+        self.supersede_lag_held += 1
+        while len(self._lag_held) > _LINEAGE_CAP:
+            self._lag_held.popitem(last=False)
 
     def _release(self, h: int) -> None:
         """Drop `h` here and ask the worker to free its bytes."""
@@ -696,6 +725,8 @@ class StateOffloadIndex:
             "supersede_skipped_shared": self.supersede_skipped_shared,
             "supersede_skipped_grid": self.supersede_skipped_grid,
             "supersede_skipped_busy": self.supersede_skipped_busy,
+            # OFFLOAD_STATE_SUPERSEDE_LAG: releases deferred by one image.
+            "supersede_lag_held": self.supersede_lag_held,
             # Superseded, then stored again before the release was published
             # (the release was withdrawn; the image is live again).
             "supersede_withdrawn": self.supersede_withdrawn,
