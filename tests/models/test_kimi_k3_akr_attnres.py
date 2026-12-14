@@ -340,3 +340,31 @@ def test_fp8_input_needs_e4m3fn(monkeypatch, lib):
     site, _ = pair(monkeypatch, lib, quant=torch.float8_e4m3fnuz)
     assert site.defers(16)
     assert site.quant_out is False
+
+
+def test_fp8_input_build_failure_falls_back_once(monkeypatch, lib):
+    monkeypatch.setenv("ATOM_K3_AKR_ATTNRES_INPUT_FP8", "1")
+    monkeypatch.setattr(akr_attnres, "_kernel_quant_out", lambda: True)
+    import aiter
+
+    monkeypatch.setattr(
+        aiter,
+        "get_hip_quant",
+        lambda qt: (lambda x, quant_dtype: ("hipq", x, quant_dtype)),
+        raising=False,
+    )
+    site, _ = pair(monkeypatch, lib, quant=torch.float8_e4m3fn)
+    assert site.defers(16)
+    calls = site.comm.calls
+    real = site.comm.allreduce_attnres_rmsnorm
+
+    def boom(*args, **kw):
+        if kw.get("quant_out"):
+            raise RuntimeError("flydsl compile")
+        return real(*args, **kw)
+
+    site.comm.allreduce_attnres_rmsnorm = boom
+    out, _ = site(*_rows())
+    assert out[0] == "hipq" and site.quant_out is False and len(calls) == 1
+    out, _ = site(*_rows())
+    assert out[0] == "hipq" and len(calls) == 2
