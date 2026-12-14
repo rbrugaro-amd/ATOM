@@ -1994,7 +1994,9 @@ class BlockManager:
         # Formatted here, one argument: the line is opt-in, and a handler that
         # takes the record's message alone sees the whole line.
         logger.info(
-            f"[TIER-LOOKUP] seq={seq.id} prompt={seq.num_prompt_tokens} "
+            f"[TIER-LOOKUP] seq={seq.id} "
+            f"req={getattr(seq, 'external_request_id', None) or '-'} "
+            f"prompt={seq.num_prompt_tokens} "
             f"hbm={max(0, probe.num_cached_blocks) * hbs} "
             f"compressed={int(getattr(seq, 'num_compressed_hit_blocks', 0) or 0) * hbs} "
             f"lmc={int(seq.offload_joint.kv_prefix_tokens or 0)} "
