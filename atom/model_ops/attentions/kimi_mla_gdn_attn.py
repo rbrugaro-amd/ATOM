@@ -41,6 +41,16 @@ from .triton_mla import TritonMLAMetadataBuilder
 MIDSTEP_SCRATCH_SLOTS = 4
 
 
+def _stage_runs_draft(config) -> bool:
+    """Whether this PP stage runs the draft: the last one, as the runner builds
+    the drafter only there (`ModelRunner.__init__`)."""
+    if int(getattr(config, "pipeline_parallel_size", 1) or 1) == 1:
+        return True
+    from aiter.dist.parallel_state import get_pp_group
+
+    return get_pp_group().is_last_rank
+
+
 class KimiMLAGDNBackend(AttentionBackend):
     @staticmethod
     def get_name() -> str:
@@ -65,6 +75,9 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
 
     def __init__(self, model_runner):
         ring = dspark_window_ring(model_runner.config)
+        # Under PP only the last stage runs the draft, so only it keeps the ring.
+        if ring is not None and not _stage_runs_draft(model_runner.config):
+            ring = None
         if ring is not None:
             self.window_ring = ring
             self.ring_planner = WindowRingPlanner(ring)
@@ -108,9 +121,9 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         """Refuse a deployment where the ring would not follow the request.
 
         It lives in the committed state slot and travels as a PAGE checkpoint
-        plane, so it needs the PAGE path, one slot per request (a rollback
-        slot set would leave it behind), and neither PP nor PCP, which no ring
-        path covers. P/D over Mooncake moves it with the KDA state
+        plane, so it needs the PAGE path and one slot per request (a rollback
+        slot set would leave it behind); no ring path covers PCP. Under PP only
+        the last stage, which runs the draft, keeps a ring. P/D over Mooncake moves it with the KDA state
         (`state_slot_regions`); MoRIIO registers its own pools and has no ring.
         """
         from atom.kv_transfer.disaggregation.factory import resolve_pd_backend
@@ -122,8 +135,6 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             problems.append("no PAGE checkpoints (RapidServe)")
         if self.slots_per_req() != 1:
             problems.append(f"{self.slots_per_req()} state slots per request")
-        if cfg.pipeline_parallel_size != 1:
-            problems.append(f"PP {cfg.pipeline_parallel_size}")
         if cfg.prefill_context_parallel_size != 1:
             problems.append(f"PCP {cfg.prefill_context_parallel_size}")
         connector = resolve_pd_backend(cfg.kv_transfer_config)
@@ -133,7 +144,7 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             raise ValueError(
                 "the released Kimi-K3.1 DSpark draft keeps its window in the "
                 "Kimi-K3 KDA state slot, which needs PAGE checkpoints, ReplaySSM "
-                "(one slot per request), PP=1, PCP=1 and P/D only over Mooncake; "
+                "(one slot per request), PCP=1 and P/D only over Mooncake; "
                 "this deployment has " + ", ".join(problems)
             )
 
@@ -429,15 +440,20 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         # KDA layer publishes no per-layer group, only ReplaySSM's cursor.
         groups = len(slot_indexed_caches(runner, self.replayssm))
         cursor = int(bool(self.replayssm))
-        if num_slot_regions != groups * len(kda) + cursor:
+        # The last stage's window ring planes follow its KDA regions, as they
+        # follow the peer's (`state_slot_regions`).
+        ring = len(self._ring_slot_tp_segments())
+        if num_slot_regions != groups * len(kda) + cursor + ring:
             raise RuntimeError(
                 f"{num_slot_regions} slot regions over {len(kda)} KDA rows "
                 f"(replayssm={self.replayssm}) are not {groups} per-layer "
-                f"groups of {len(kda)} plus {cursor} cursor"
+                f"groups of {len(kda)} plus {cursor} cursor and {ring} ring planes"
             )
         slots = [g * len(kda_pos) + pos for g in range(groups) for pos in kda]
         if cursor:
             slots.append(groups * len(kda_pos))
+        base = groups * len(kda_pos) + cursor
+        slots += range(base, base + ring)
         return mla, slots
 
     # Every PP stage scatters its own layers' state into the unit ids the head
