@@ -699,8 +699,16 @@ class PageUnitCheckpointStore:
         record = self.records[checkpoint_id]
         record.pin_count += 1
         record.restores += 1
-        self._lru.move_to_end(checkpoint_id)
-        self._lru[checkpoint_id] = monotonic()
+        if record.restores == 1 and envs.ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE:
+            # A session's prompt-end anchor is read once, by its next turn,
+            # which files the anchor that supersedes it: spend it first rather
+            # than wait for the successor's restore to demote it
+            # (`rerank_checkpoints`). Read again, it is shared and kept warm.
+            self._lru.move_to_end(checkpoint_id, last=False)
+            self._lru[checkpoint_id] = float("-inf")
+        else:
+            self._lru.move_to_end(checkpoint_id)
+            self._lru[checkpoint_id] = monotonic()
         op = CheckpointRestoreOp(
             dst_slot=dst_slot,
             unit_ids=record.unit_ids,

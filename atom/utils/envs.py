@@ -723,6 +723,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STATE_CHECKPOINT_DEMAND": lambda: (
         os.getenv("ATOM_STATE_CHECKPOINT_DEMAND", "1") == "1"
     ),
+    # Set to 1 so that a PAGE-backed state checkpoint's first restore moves it
+    # to the cold end of the store's LRU instead of the warm end: a session's
+    # prompt-end anchor, read by its next turn (which files the anchor that
+    # supersedes it), is then spent before every image not yet read, rather
+    # than when its successor is restored (`rerank_checkpoints`, #3700). An
+    # image restored again is shared and refreshed as before. Kimi-K3.1 PP8
+    # P/D prefill (endpoints, pre-#3700): computed tokens 18.4% -> 4.6%.
+    "ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE": lambda: _flag_env(
+        "ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE"
+    ),
     # Kimi-K3 latent MoE: quantize `routed_expert_{up,down}_proj` (stored BF16
     # in the checkpoint) to MXFP4 after load, as before #2776 made a layer the
     # checkpoint stores unquantized stay BF16. ~7 GB/rank of replicated weight
