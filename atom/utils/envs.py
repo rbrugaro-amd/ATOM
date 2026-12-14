@@ -891,6 +891,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Off (default): W_UV BMM + mailbox combine + fused gate/quant.
     "ATOM_K3_DSA_FUSED_COMBINE": lambda: os.getenv("ATOM_K3_DSA_FUSED_COMBINE", "0")
     == "1",
+    # Kimi-K3.1 TP8/DCP8 sparse decode attention on FlyDSL's many-head kernel
+    # (model_ops/kimi_k3/flydsl_sparse_mla.py, vLLM's in-tree kernel): one
+    # launch instead of the persistent asm decode's patch + mla_a8w8 + reduce.
+    # "1" fp16 PV, "fp8pv" FP8 PV (as vLLM's InferenceX run). Off (default): asm.
+    "ATOM_K3_DSA_FLYDSL_MLA": lambda: os.getenv("ATOM_K3_DSA_FLYDSL_MLA", "0"),
     # Kimi-K3 DSpark GQA draft (incl. the released K3.1 SWA draft): the context
     # projection `fc` ([hidden * 5 -> hidden], bf16, ~0.5 GB) split over TP by
     # output column and all-gathered, as ROCm/ATOM#4300 does for MiniMax-M3.1.
