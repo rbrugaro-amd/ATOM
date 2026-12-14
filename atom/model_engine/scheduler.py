@@ -3784,7 +3784,17 @@ class Scheduler:
                     self.block_manager.state_hbm_boundaries,
                     self.block_manager.state_tier_boundaries,
                     self.block_manager.state_rebuilt_boundaries,
-                    " ".join(f"{k}={v}" for k, v in sorted(skips.items())),
+                    " ".join(f"{k}={v}" for k, v in sorted(skips.items()))
+                    # ATOM_STATE_TIER_DEMAND: rungs placed for those skips.
+                    + (
+                        f" tier_demands={tier_demands}"
+                        if (
+                            tier_demands := getattr(
+                                self.block_manager, "tier_demands_recorded", 0
+                            )
+                        )
+                        else ""
+                    ),
                 )
 
         # Admission has finished, so scratch cannot take a request's slot.

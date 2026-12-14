@@ -330,6 +330,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_DROP_SUPERSEDED_CKPT": lambda: _flag_env(
         "ATOM_SCHED_DROP_SUPERSEDED_CKPT", "0"
     ),
+    # Joint KV/state tier load: when LMCache holds a prefix past the HBM hit but
+    # no state image sits on a boundary the tier can serve
+    # (`no_rung_above_hbm`), the request that recomputes it also checkpoints
+    # the state at the tier's chunk floor of that prefix, so the next request
+    # sharing it finds KV and state on one boundary. Off by default.
+    "ATOM_STATE_TIER_DEMAND": lambda: _flag_env("ATOM_STATE_TIER_DEMAND", "0"),
     # One INFO `[TIER-LOOKUP]` line per prefill admission: HBM hit, LMCache
     # reach, the joint boundary or why there is none. Off by default.
     "ATOM_TIER_LOOKUP_LOG": lambda: _flag_env("ATOM_TIER_LOOKUP_LOG", "0"),

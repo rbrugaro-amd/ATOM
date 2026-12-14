@@ -412,6 +412,10 @@ class Sequence:
         # `BlockManager._record_checkpoint_demand` at admission; this one is
         # read by `checkpoint_cut` and `checkpointers_at`, which must agree.
         self.checkpoint_demand_pos = 0
+        # The demand above was placed by `BlockManager._record_tier_demand`
+        # (ATOM_STATE_TIER_DEMAND): at the tier's chunk floor of a prefix other
+        # prompts share, so it is a shared rung, not this seq's own image.
+        self.checkpoint_demand_shared = False
         # Which of the three demand counters this seq has already been put
         # against. `can_allocate` re-runs for a sequence the queue keeps
         # deferring, and the position above cannot serve as the marker for any
@@ -422,6 +426,7 @@ class Sequence:
         self.checkpoint_demand_counted = False
         self.checkpoint_demand_declined = False
         self.checkpoint_demand_dropped = False
+        self.checkpoint_tier_demand_counted = False
         # The demand's sibling: this prompt's own end, floored to the hash
         # grid. 0 = nowhere.
         #

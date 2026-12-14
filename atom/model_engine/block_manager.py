@@ -548,6 +548,11 @@ class BlockManager:
         # ATOM_TIER_LOOKUP_LOG: one `[TIER-LOOKUP]` line per committed
         # admission, so a run can count its tier misses by reason per request.
         self.tier_lookup_log: bool = envs.ATOM_TIER_LOOKUP_LOG
+        # ATOM_STATE_TIER_DEMAND: a `no_rung_above_hbm` admission checkpoints
+        # the state at the tier's chunk floor of the KV it found there
+        # (`_record_tier_demand`). Counted once per request.
+        self.state_tier_demand: bool = envs.ATOM_STATE_TIER_DEMAND
+        self.tier_demands_recorded = 0
         # The LMCache chunk size in tokens, read where the config is rather than
         # off the connector object.
         self._joint_chunk_tokens = 0
@@ -1897,9 +1902,70 @@ class BlockManager:
             ):
                 return False
             self._commit_joint_boundary(seq, decision)
+            if self.state_tier_demand:
+                self._record_tier_demand(seq, decision, probe)
             if self.tier_lookup_log:
                 self._log_tier_lookup(seq, decision, probe)
         return True
+
+    def _record_tier_demand(
+        self, seq: Sequence, decision: JointBoundaryDecision, probe: AdmissionProbe
+    ) -> None:
+        """`ATOM_STATE_TIER_DEMAND`: turn a `no_rung_above_hbm` into a rung.
+
+        The tier holds KV for this prompt past its HBM hit, but no state image
+        sits on a boundary that KV can serve, so the request recomputes the
+        whole prefix. The usual demand (`_record_checkpoint_demand`) cannot see
+        this gap: it asks the HBM KV prefix what a checkpoint would have
+        recovered, and here that prefix has left HBM (or a sibling's prefix
+        never entered it). So the KV the tier holds is the only record of where
+        prompts share content, and its chunk floor is where the next request
+        over the same prefix can resume: a sibling subagent forking after a
+        shared header, or a request re-sending this prefix.
+
+        The rung sits on the chunk grid the joint load moves (`_joint_kv_
+        boundary` needs the whole chunk covering a boundary), at most the tier's
+        reach and above the HBM hit; it obeys the same `successor_room` test as
+        the prompt-end anchor, and the same room check as any demand. A demand
+        the HBM gap already placed at or above it wins. Cost: one prefill chunk
+        cut and one image per such admission (an HBM PAGE image, which the CPU
+        tier then stores like every kept checkpoint), at most one per request.
+        """
+        if decision.skip_reason != "no_rung_above_hbm":
+            return
+        if self.state_checkpoint_interval_tokens == 0 or not self.state.enabled:
+            return
+        chunk, hbs = self._joint_chunk_tokens, self.hash_block_size
+        if chunk <= 0 or chunk % hbs:
+            return
+        pos = decision.tier_reach_tokens - decision.tier_reach_tokens % chunk
+        if pos <= max(0, probe.num_cached_blocks) * hbs:
+            return
+        if seq.checkpoint_demand_pos >= pos:
+            return
+        room = min(
+            (c.successor_room for c in self.state_caches if c.applies(seq)),
+            default=inf,
+        )
+        if isinf(room):
+            return
+        room = max(int(room), self.min_final_prefill_rows)
+        if seq.num_prompt_tokens - pos < room:
+            return
+        # The prompt-end anchor already files an image there.
+        if pos == seq.checkpoint_end_pos:
+            return
+        protected_hash = (
+            probe.block_hashes[probe.num_cached_blocks - 1]
+            if 0 < probe.num_cached_blocks <= len(probe.block_hashes)
+            else None
+        )
+        if not self._checkpoint_has_room(probe.num_new_blocks or 0, protected_hash):
+            return
+        seq.checkpoint_demand_pos = pos
+        seq.checkpoint_demand_shared = True
+        self.tier_demands_recorded += not seq.checkpoint_tier_demand_counted
+        seq.checkpoint_tier_demand_counted = True
 
     def _log_tier_lookup(
         self, seq: Sequence, decision: JointBoundaryDecision, probe: AdmissionProbe
@@ -2212,7 +2278,13 @@ class BlockManager:
                 not aimed
                 or snapshot_step >= 0
                 or (seq.checkpoint_end_pos and pos == seq.checkpoint_end_pos)
-                or (seq.checkpoint_demand_pos and pos == seq.checkpoint_demand_pos)
+                or (
+                    seq.checkpoint_demand_pos
+                    and pos == seq.checkpoint_demand_pos
+                    # A tier demand (ATOM_STATE_TIER_DEMAND) marks a prefix
+                    # other prompts share: a rung, never a supersede target.
+                    and not seq.checkpoint_demand_shared
+                )
             )
         self.state_offload.note_filed(seq.id, h, grid=not own)
 
@@ -3292,6 +3364,7 @@ class BlockManager:
             seq.checkpoint_demand_declined = True
             demand = 0
         seq.checkpoint_demand_pos = demand
+        seq.checkpoint_demand_shared = False
         # Counted when the demand first appears rather than once per attempt —
         # otherwise one deferred request inflates the denominator the
         # convergence check above is read against. A separate marker from the
@@ -3595,7 +3668,7 @@ class BlockManager:
             # filed here would go unmarked, i.e. unprotected. Own placements
             # are the snapped anchor and the snapped demand; the rest is grid.
             own_positions = {seq.midstep_anchor_pos}
-            if seq.checkpoint_demand_pos:
+            if seq.checkpoint_demand_pos and not seq.checkpoint_demand_shared:
                 own_positions.add(
                     snap_midstep_position(
                         seq.checkpoint_demand_pos, start, end, self.midstep_grid
@@ -3746,6 +3819,7 @@ class BlockManager:
             "demands_dropped_at_grid_hit": self.demands_dropped_at_grid_hit,
             "chunks_cut_for_demand": self.chunks_cut_for_demand,
             "chunks_cut_for_end": self.chunks_cut_for_end,
+            "tier_demands_recorded": self.tier_demands_recorded,
             "midstep_positions_unreadable": self.midstep_positions_unreadable,
             "joint_boundaries": self.joint_boundaries,
             "state_hbm": self.state_hbm_boundaries,
@@ -4228,6 +4302,8 @@ class BlockManager:
         seq.checkpoint_demand_counted = False
         seq.checkpoint_demand_declined = False
         seq.checkpoint_demand_dropped = False
+        seq.checkpoint_demand_shared = False
+        seq.checkpoint_tier_demand_counted = False
         # The anchor is derived from `num_prompt_tokens` alone, so it would
         # still be correct on re-admission — but `_record_checkpoint_end` runs
         # unconditionally in `can_allocate`, and leaving a stale value here
