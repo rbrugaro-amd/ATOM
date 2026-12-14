@@ -23,6 +23,7 @@ class TestTierLookupLog:
     @pytest.fixture(autouse=True)
     def _env(self, monkeypatch):
         for name in (
+            "ATOM_STATE_TIER_DEMAND",
             "ATOM_TIER_LOOKUP_LOG",
             "OFFLOAD_STATE_SUPERSEDE",
             "ATOM_STATE_CHECKPOINT_END_MARGIN",

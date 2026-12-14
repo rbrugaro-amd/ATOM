@@ -1983,31 +1983,25 @@ class BlockManager:
         """
         hbs = self.hash_block_size
         joint = decision.skip_reason is None
+        if not joint:
+            state = "-"
+        elif decision.rebuilds_state:
+            state = "rebuilt"
+        else:
+            state = "hbm" if decision.state_from_hbm else "tier"
+        demand = seq.checkpoint_demand_pos
+        tier_demand = demand if getattr(seq, "checkpoint_demand_shared", False) else 0
+        # Formatted here, one argument: the line is opt-in, and a handler that
+        # takes the record's message alone sees the whole line.
         logger.info(
-            "[TIER-LOOKUP] seq=%s prompt=%d hbm=%d compressed=%d lmc=%d "
-            "outcome=%s boundary=%d state=%s reach=%d anchor=%d demand=%d "
-            "tier_demand=%d",
-            seq.id,
-            seq.num_prompt_tokens,
-            max(0, probe.num_cached_blocks) * hbs,
-            int(getattr(seq, "num_compressed_hit_blocks", 0) or 0) * hbs,
-            int(seq.offload_joint.kv_prefix_tokens or 0),
-            "joint" if joint else decision.skip_reason,
-            decision.boundary_tokens if joint else 0,
-            (
-                "-"
-                if not joint
-                else (
-                    "rebuilt"
-                    if decision.rebuilds_state
-                    else "hbm" if decision.state_from_hbm else "tier"
-                )
-            ),
-            decision.tier_reach_tokens,
-            seq.checkpoint_end_pos,
-            seq.checkpoint_demand_pos,
-            int(getattr(seq, "checkpoint_demand_shared", False))
-            * seq.checkpoint_demand_pos,
+            f"[TIER-LOOKUP] seq={seq.id} prompt={seq.num_prompt_tokens} "
+            f"hbm={max(0, probe.num_cached_blocks) * hbs} "
+            f"compressed={int(getattr(seq, 'num_compressed_hit_blocks', 0) or 0) * hbs} "
+            f"lmc={int(seq.offload_joint.kv_prefix_tokens or 0)} "
+            f"outcome={'joint' if joint else decision.skip_reason} "
+            f"boundary={decision.boundary_tokens if joint else 0} state={state} "
+            f"reach={decision.tier_reach_tokens} anchor={seq.checkpoint_end_pos} "
+            f"demand={demand} tier_demand={tier_demand}"
         )
 
     def _resume_hash_off_hbm(
