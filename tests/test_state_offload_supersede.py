@@ -25,6 +25,8 @@ class _Carrier:
 
 def _index(monkeypatch, mode="1"):
     monkeypatch.setenv("OFFLOAD_STATE_SUPERSEDE", mode)
+    # These pin the immediate release; the lag has its own tests.
+    monkeypatch.delenv("OFFLOAD_STATE_SUPERSEDE_LAG", raising=False)
     return StateOffloadIndex(max_cpu_entries=1000)
 
 
