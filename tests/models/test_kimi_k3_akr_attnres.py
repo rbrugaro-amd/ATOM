@@ -40,6 +40,7 @@ class Site:
 class Lib:
     def __init__(self, available=True, why=None):
         self._available, self.why, self.blocked = available, why, []
+        self.why_fp8 = None
 
     def available(self):
         return self._available
@@ -48,17 +49,19 @@ class Lib:
         assert hidden == H
         return Comm()
 
-    def allreduce_attnres_rmsnorm_blocker(self, comm, *args):
-        self.blocked.append(args)
-        return self.why
+    def allreduce_attnres_rmsnorm_blocker(self, comm, *args, **kw):
+        self.blocked.append((args, kw) if kw else args)
+        return self.why_fp8 if kw.get("quant_out") else self.why
 
 
 class Comm:
     def __init__(self):
         self.calls = []
 
-    def allreduce_attnres_rmsnorm(self, *args):
-        self.calls.append(args)
+    def allreduce_attnres_rmsnorm(self, *args, **kw):
+        self.calls.append((args, kw) if kw else args)
+        if kw.get("quant_out"):
+            return ("codes", "scale"), "prefix"
         return "out", "prefix"
 
 
@@ -143,7 +146,9 @@ class InSite(Site):
         return "stock", "stock-prefix"
 
 
-def pair(monkeypatch, lib, layer_idx=13, row_tail=False, hooks=False, chain=True):
+def pair(
+    monkeypatch, lib, layer_idx=13, row_tail=False, hooks=False, chain=True, quant=None
+):
     from atom.models.kimi_k3 import akr_moe
 
     monkeypatch.setenv("ATOM_K3_AKR_ATTNRES_INPUT", "1")
@@ -158,7 +163,7 @@ def pair(monkeypatch, lib, layer_idx=13, row_tail=False, hooks=False, chain=True
         _forward_pre_hooks={},
     )
     cur = NS(
-        self_attention_attn_res=InSite(layer_idx),
+        self_attention_attn_res=InSite(layer_idx, quant=quant),
         hidden_size=H,
         layer_idx=layer_idx,
     )
@@ -268,3 +273,70 @@ def test_pairing_leaves_the_module_tree_alone(monkeypatch):
     assert layers[0]._akr_next is layers[1] and layers[1]._akr_next is layers[2]
     assert layers[0]._akr_input is None and layers[2]._akr_input.prev is layers[1]
     assert not layers[0]._modules and set(ctx) == {"model.layers.1", "model.layers.2"}
+
+
+# ---- ATOM_K3_AKR_ATTNRES_INPUT_FP8 -------------------------------------------
+
+
+def test_input_fp8_off_by_default(monkeypatch):
+    monkeypatch.delenv("ATOM_K3_AKR_ATTNRES_INPUT_FP8", raising=False)
+    assert not akr_attnres.input_fp8_enabled()
+
+
+def _rows():
+    return torch.zeros(16, H), torch.zeros(16, H), torch.zeros(16, 8, H)
+
+
+@pytest.mark.parametrize("kernel_has_it", [True, False])
+def test_fp8_input_comes_from_the_fused_kernel(monkeypatch, lib, kernel_has_it):
+    monkeypatch.setenv("ATOM_K3_AKR_ATTNRES_INPUT_FP8", "1")
+    monkeypatch.setattr(akr_attnres, "_kernel_quant_out", lambda: kernel_has_it)
+    site, _ = pair(monkeypatch, lib, quant=torch.float8_e4m3fn)
+    assert site.defers(16)
+    if not kernel_has_it:
+        # an amd_kernels without quant_out: the bf16 call + the separate quant
+        import aiter
+
+        monkeypatch.setattr(
+            aiter,
+            "get_hip_quant",
+            lambda qt: (lambda x, quant_dtype: ("hipq", x, quant_dtype)),
+            raising=False,
+        )
+        out, _ = site(*_rows())
+        assert out[0] == "hipq" and out[1] == "out"
+        ((args),) = site.comm.calls
+        assert not isinstance(args[-1], dict)
+        return
+    out, prefix_out = site(*_rows())
+    assert out == ("codes", "scale") and prefix_out == "prefix"
+    ((args, kw),) = site.comm.calls
+    assert kw == {"quant_out": True}
+
+
+def test_fp8_input_declined_falls_back_to_bf16_and_quant(monkeypatch, lib):
+    monkeypatch.setenv("ATOM_K3_AKR_ATTNRES_INPUT_FP8", "1")
+    monkeypatch.setattr(akr_attnres, "_kernel_quant_out", lambda: True)
+    import aiter
+
+    monkeypatch.setattr(
+        aiter,
+        "get_hip_quant",
+        lambda qt: (lambda x, quant_dtype: ("hipq", x, quant_dtype)),
+        raising=False,
+    )
+    site, _ = pair(monkeypatch, lib, quant=torch.float8_e4m3fn)
+    assert site.defers(16)
+    lib.why_fp8 = "allreduce_attnres_rmsnorm: this kernel has no FP8 output"
+    out, _ = site(*_rows())
+    assert out[0] == "hipq" and out[1] == "out"
+    (args,) = site.comm.calls
+    assert not isinstance(args[-1], dict)
+
+
+def test_fp8_input_needs_e4m3fn(monkeypatch, lib):
+    monkeypatch.setenv("ATOM_K3_AKR_ATTNRES_INPUT_FP8", "1")
+    monkeypatch.setattr(akr_attnres, "_kernel_quant_out", lambda: True)
+    site, _ = pair(monkeypatch, lib, quant=torch.float8_e4m3fnuz)
+    assert site.defers(16)
+    assert site.quant_out is False
