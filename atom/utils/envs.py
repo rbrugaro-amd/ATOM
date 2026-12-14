@@ -2108,6 +2108,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "OFFLOAD_STATE_SUPERSEDE": lambda: max(
         0, _int_env_or_default("OFFLOAD_STATE_SUPERSEDE", 0)
     ),
+    # With OFFLOAD_STATE_SUPERSEDE: release a predecessor only when its
+    # successor is superseded in turn, so every chain keeps its last two images
+    # (forks from the previous prompt end, tail-rewriting next turns).
+    "OFFLOAD_STATE_SUPERSEDE_LAG": lambda: _flag_env(
+        "OFFLOAD_STATE_SUPERSEDE_LAG", "0"
+    ),
     # GPU staging buffer size in LMCache chunks, and an upper bound in bytes.
     # Unset derives the size from the KV geometry.
     "OFFLOAD_GPU_STAGING_CHUNKS": lambda: _optional_int_env(
