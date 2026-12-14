@@ -201,6 +201,14 @@ class KVConnectorSchedulerBase(ABC):
         """Build a metadata snapshot of pending transfer requests."""
         ...
 
+    def take_early_saves(self, req_ids) -> dict:
+        """`ATOM_PD_EARLY_T0_REGISTER`: the queued source registrations of
+        `req_ids` (finished producer requests) that the workers can take
+        beside a forward, removed from the next `build_connector_meta`, as
+        `{req_id: {"block_ids", "swa_block_ids", "slot_index"}}` (the entries
+        a worker's `cache_saved_prefills` takes). None here."""
+        return {}
+
     @abstractmethod
     def update_state_after_alloc(self, seq: Any) -> None:
         """Update internal state after the scheduler allocates blocks."""

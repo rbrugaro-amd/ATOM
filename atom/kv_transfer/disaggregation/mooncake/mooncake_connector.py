@@ -688,6 +688,33 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
                 self._last_early_handoff_stats = stats
         return meta
 
+    def take_early_saves(self, req_ids) -> dict:
+        """`ATOM_PD_EARLY_T0_REGISTER`: the legacy-relay source registrations
+        of `req_ids`, taken out of `_reqs_need_save` so the next metadata does
+        not register them again (a registration after the transfer finished
+        would outlive it). Only a TP-TP producer's non-chunked saves, and not
+        with the send process (its pipe has one writer); everything else stays
+        queued for the next metadata."""
+        if not self.is_producer or self.pp_size != 1 or envs.ATOM_PD_SEND_PROCESS:
+            return {}
+        taken = {}
+        for req_id in req_ids:
+            entry = self._reqs_need_save.get(req_id)
+            if entry is None:
+                continue
+            req, block_ids, slot_idx = entry
+            params = req.kv_transfer_params or {}
+            if params.get("chunked_transfer"):
+                continue
+            del self._reqs_need_save[req_id]
+            params["local_slot_index"] = slot_idx
+            taken[req_id] = {
+                "block_ids": list(block_ids),
+                "swa_block_ids": _swa_ring_ids(req),
+                "slot_index": slot_idx,
+            }
+        return taken
+
     def cancel_preadmission(self, seq: Sequence) -> None:
         """Undo only producer state installed by an undispatched allocation."""
         undo = self._producer_admission_undo.pop(seq.id, None)
