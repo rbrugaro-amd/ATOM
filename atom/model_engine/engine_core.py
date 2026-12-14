@@ -349,12 +349,13 @@ class EngineCore:
         self._next_idle_kv_drain = 0.0
         # `ATOM_STEP_PROFILE`: per-step host phase times (None when off).
         self._step_prof = EngineStepProfile() if envs.ATOM_STEP_PROFILE else None
-        if envs.ATOM_PD_EARLY_T0_HANDOFF:
-            self._init_early_t0()
         if self.kv_transfer_enabled and self.runs_step_hooks:
             self.step_hooks = kv_transfer_step_hooks(self, config)
             # Physical: one output per launched worker, else this waits forever.
             self.kv_aggregator = KVOutputAggregator(world_size=config.tp_world_size)
+        if envs.ATOM_PD_EARLY_T0_HANDOFF:
+            # After the step hooks, which may claim the forward wait.
+            self._init_early_t0()
 
         self.utility_handler = EngineUtilityHandler(
             self.runner_mgr,
@@ -379,12 +380,21 @@ class EngineCore:
         of with that forward's reply (`atom.model_engine.early_handoff`). Only
         on a deferred P/D producer (`is_deferred_pd_producer`), whose scheduler
         watches the holds."""
+        why = None
         if getattr(self.scheduler, "_producer_watch", None) is None:
+            why = (
+                "this engine is not a P/D producer under deferred output "
+                "(ATOM_PD_PRODUCER_DEFER_OUTPUT=1 for recurrent-state models, PP=1)"
+            )
+        elif getattr(self.runner_mgr, "while_forward", None) is not None:
+            # Its pass would allocate, mid-forward, what an early finish
+            # frees mid-forward; kept apart rather than reasoned through.
+            why = "ATOM_OFFLOAD_MIDFORWARD_LOAD runs passes during the forward"
+        if why is not None:
             logger.warning(
-                "%s: ATOM_PD_EARLY_T0_HANDOFF is set but stays off: this engine "
-                "is not a P/D producer under deferred output "
-                "(ATOM_PD_PRODUCER_DEFER_OUTPUT=1 for recurrent-state models, PP=1)",
+                "%s: ATOM_PD_EARLY_T0_HANDOFF is set but stays off: %s",
                 self.label,
+                why,
             )
             return
         self._early_t0 = EarlyT0Handoff(self.label)

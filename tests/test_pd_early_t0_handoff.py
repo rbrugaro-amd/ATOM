@@ -450,6 +450,10 @@ def test_the_engine_arms_only_on_a_deferred_producer(engine_mod, caplog):
     assert core._early_t0 is None and core.runner_mgr.on_early_output is None
     assert any("stays off" in r.getMessage() for r in caplog.records)
     core.scheduler = SimpleNamespace(_producer_watch=object())
+    core.runner_mgr = SimpleNamespace(on_early_output=None, while_forward=print)
+    core._init_early_t0()  # mid-forward load passes: kept apart
+    assert core._early_t0 is None and core.runner_mgr.on_early_output is None
+    core.runner_mgr = SimpleNamespace(on_early_output=None, while_forward=None)
     core._init_early_t0()
     assert core._early_t0 is not None
     assert core.runner_mgr.on_early_output == core._on_early_t0
