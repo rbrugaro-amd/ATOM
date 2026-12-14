@@ -81,7 +81,7 @@ from atom.model_ops.dcp_ops import (
     dcp_gather_sparse_prefill_kv,
 )
 from atom.model_ops.indexer.schedule import skips_index_topk
-from atom.model_ops.kimi_k3 import dsa_combine
+from atom.model_ops.kimi_k3 import dsa_combine, flydsl_sparse_mla
 from atom.model_ops.layernorm import RMSNorm
 from atom.model_ops.linear import use_triton_gemm
 from atom.model_ops.mla_fused.q_out_writer import select_decode_q_writer
@@ -1168,6 +1168,12 @@ class MLAAttention(nn.Module):
                 dcp_mailbox_max_tokens(get_current_atom_config()),
             )
 
+        # ATOM_K3_DSA_FLYDSL_MLA: the DCP8 sparse decode's attention on FlyDSL's
+        # many-head kernel instead of the persistent asm decode. Resolved in
+        # process_weights_after_loading (it JIT-compiles before capture);
+        # (softmax scale, V descale) once it is on.
+        self._flydsl_mla: tuple[float, float] | None = None
+
         # Row view of q_proj used by prefill; see _local_q_proj. Initialized here
         # rather than in process_weights_after_loading so it exists no matter
         # which quantization branch that method takes.
@@ -1569,6 +1575,7 @@ class MLAAttention(nn.Module):
         return kv_cache.view(-1, page_size * entry)
 
     def process_weights_after_loading(self):
+        self._prepare_flydsl_mla()
         if is_rocm_aiter_fp4bmm_enabled():
             kv_b_proj_weight = get_and_maybe_dequant_weights(self.kv_b_proj)
             self.W_K, self.W_K_scale, W_V, self.W_V_scale = quark_post_load_weights(
@@ -3190,6 +3197,79 @@ class MLAAttention(nn.Module):
             )
         return buffers
 
+    def _prepare_flydsl_mla(self) -> None:
+        """Turn ATOM_K3_DSA_FLYDSL_MLA on for this layer when its decode is the
+        one the kernel serves: sparse, DCP8 over 96 gathered heads, a plain FP8
+        cache of 576-byte rows. Compiles the kernels (once a device)."""
+        self._flydsl_mla = None
+        if not flydsl_sparse_mla.enabled():
+            return
+        why = None
+        if not (self.is_sparse_mla and self.dcp_world_size == 8):
+            why = "needs a sparse MLA layer under DCP8"
+        elif self.num_heads * self.dcp_world_size != flydsl_sparse_mla.HEADS:
+            why = f"{self.num_heads} x {self.dcp_world_size} heads, needs 96"
+        elif self.use_triton_mla or self.use_seg_mla or self.kv_shuffled:
+            why = "needs the plain (page size 1) aiter KV layout"
+        elif not str(self.kv_cache_dtype).startswith("fp8"):
+            why = f"kv_cache_dtype {self.kv_cache_dtype}, needs fp8"
+        elif (
+            self.kv_lora_rank != flydsl_sparse_mla.KV_LORA_RANK
+            or self.qk_rope_head_dim != flydsl_sparse_mla.QK_ROPE_HEAD_DIM
+        ):
+            why = "needs kv_lora_rank 512 + rope 64"
+        elif not flydsl_sparse_mla.warmup(torch.cuda.current_device()):
+            why = "the kernel did not build (logged above)"
+        if why is not None:
+            flydsl_sparse_mla._log_once(
+                "flydsl-mla-layer:" + why,
+                "Kimi-K3 FlyDSL sparse MLA off for this layer: %s",
+                why,
+            )
+            return
+        q_scale = float(self._q_scale)
+        k_scale = float(self._k_scale)
+        self._flydsl_mla = (self.scale * q_scale * k_scale, k_scale)
+
+    def _flydsl_mla_decode(self, q, kv_cache, kv_indptr, kv_indices, o, return_lse):
+        """The DCP8 sparse decode on FlyDSL (ATOM_K3_DSA_FLYDSL_MLA), writing
+        ``o``'s first 96 heads: ``(o, lse)``, or None when the call is outside
+        the kernel's slice (logged once; the caller runs the asm decode)."""
+        heads = flydsl_sparse_mla.HEADS
+        if q.shape[1] < heads:
+            return None
+        qh, oh = q[:, :heads], o[:, :heads]
+        why = flydsl_sparse_mla.call_reason(qh, kv_cache, kv_indptr, kv_indices, oh)
+        if why is not None:
+            flydsl_sparse_mla._log_once(
+                "flydsl-mla-call:" + why,
+                "Kimi-K3 FlyDSL sparse MLA declined a decode: %s",
+                why,
+            )
+            return None
+        softmax_scale, v_scale = self._flydsl_mla
+        _, lse = flydsl_sparse_mla.forward(
+            qh,
+            kv_cache,
+            kv_indptr,
+            kv_indices,
+            softmax_scale,
+            output_scale=v_scale,
+            out=oh,
+            return_lse=return_lse,
+        )
+        if lse is not None and q.shape[1] > heads:
+            # The padding heads' LSE is dropped by the restore below.
+            full = torch.full(
+                (q.shape[0], q.shape[1]),
+                float("-inf"),
+                dtype=lse.dtype,
+                device=lse.device,
+            )
+            full[:, :heads] = lse
+            lse = full
+        return o, lse
+
     def decode_is_persistent(self) -> bool:
         """Whether this layer's aiter decode runs the persistent kernel over the
         step's work plan (`mla_decode_is_persistent`)."""
@@ -3374,6 +3454,30 @@ class MLAAttention(nn.Module):
                     # real lengths are here, not in sparse_kv_indptr; `B` is a
                     # token count on both branches.
                     paged_kv_indptr = attn_metadata.dcp_sparse_kv_indptr[: B + 1]
+
+            if (
+                getattr(self, "_flydsl_mla", None) is not None
+                and self.is_sparse_mla
+                and self.dcp_world_size > 1
+            ):
+                done = self._flydsl_mla_decode(
+                    q,
+                    kv_c_and_k_pe_cache,
+                    paged_kv_indptr,
+                    paged_kv_indices,
+                    o,
+                    return_lse,
+                )
+                if done is not None:
+                    o, final_lse = done
+                    o = self._restore_decode_query_heads(o, num_heads_q)
+                    if final_lse is not None:
+                        final_lse = self._restore_decode_query_heads(
+                            final_lse, num_heads_q
+                        )
+                    if return_lse:
+                        return o, final_lse
+                    return o
 
             use_persistent_mode = self.decode_is_persistent()
             # Sparse DCP points a qualified template at the current selection,
