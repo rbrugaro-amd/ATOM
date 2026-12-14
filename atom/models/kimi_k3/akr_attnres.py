@@ -328,9 +328,21 @@ class InputSite:
                 self.comm, *args, quant_out=True
             )
             if why is None:
-                (codes, scale), pout = self.comm.allreduce_attnres_rmsnorm(
-                    *args, quant_out=True
-                )
+                try:
+                    (codes, scale), pout = self.comm.allreduce_attnres_rmsnorm(
+                        *args, quant_out=True
+                    )
+                except Exception as e:  # noqa: BLE001 - the kernel did not build
+                    # Deterministic (the same JIT on every rank), so every rank
+                    # drops to the bf16 call below together; nothing launched.
+                    self.quant_out = False
+                    _log_once(
+                        "attnres-in-fp8-fail",
+                        "Kimi-K3 fused AttnRes FP8 output off: %s: %s",
+                        type(e).__name__,
+                        e,
+                    )
+                    return self(partial, prefix, block_residual)
                 _log_once(
                     "attnres-in-fp8:on",
                     "Kimi-K3 fused AttnRes writes the KDA in_proj's FP8 input "
