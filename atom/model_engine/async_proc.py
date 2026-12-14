@@ -46,6 +46,7 @@ from atom.model_engine.collective_rpc import (
     checked_timeout,
     is_plain_rpc_value,
 )
+from atom.model_engine.early_handoff import EarlyT0Output
 from atom.process_env import (
     gpu_worker_env,
     scoped_env,
@@ -220,6 +221,13 @@ class AsyncIOProc:
         runner_class = resolve_obj_by_qualname(runner_qualname)
         self.runners: list[object] = []
         self.runners = [runner_class(rank, *args, **kwargs)]
+        if output_addr is not None and envs.ATOM_PD_EARLY_T0_HANDOFF:
+            # Rank 0 sends its early final-chunk ids beside the forward
+            # replies, to the same channel (`ModelRunner.bind_early_t0`).
+            for runner in self.runners:
+                bind = getattr(runner, "bind_early_t0", None)
+                if callable(bind):
+                    bind(output_addr)
         if side_kv_addr is not None:
             self._kv_meta_lock = threading.Lock()
             threading.Thread(
@@ -461,6 +469,10 @@ class AsyncIOProcManager:
     # each time `wake` is called meanwhile.
     while_forward = None
     _wake_queued = False
+    # Called on the calling thread by a `call_func` that waits for any reply,
+    # with each `EarlyT0Output` TP rank 0 sent meanwhile
+    # (`ATOM_PD_EARLY_T0_HANDOFF`); None drops them.
+    on_early_output = None
 
     # The public collective_rpc runs only these.
     _PUBLIC_RPC_METHODS: ClassVar[frozenset[str]] = COLLECTIVE_RPC_METHODS
@@ -1012,13 +1024,24 @@ class AsyncIOProcManager:
         self.rpc_broadcast_mq.enqueue(msg)
         if wait_out:
             ret = self.outputs_queue.get()
-            while ret is _WAKE:
-                self._wake_queued = False
-                if func_name in _FORWARD_RPCS and self.while_forward is not None:
-                    self.while_forward()
+            early_error = None
+            while ret is _WAKE or isinstance(ret, EarlyT0Output):
+                if ret is _WAKE:
+                    self._wake_queued = False
+                    if func_name in _FORWARD_RPCS and self.while_forward is not None:
+                        self.while_forward()
+                elif self.on_early_output is not None and early_error is None:
+                    try:
+                        self.on_early_output(ret)
+                    except BaseException as exc:  # noqa: BLE001 - raised below
+                        # Raised once the reply is taken, so the next call
+                        # does not read this one's reply as its own.
+                        early_error = exc
                 ret = self.outputs_queue.get()
             if isinstance(ret, SystemExit):
                 raise ret
+            if early_error is not None:
+                raise early_error
             return ret
 
     def wake(self) -> None:
@@ -1033,7 +1056,10 @@ class AsyncIOProcManager:
         """Whether the reply a `call_func` waits for is already queued (a
         queued wake is none)."""
         with self.outputs_queue.mutex:
-            return any(out is not _WAKE for out in self.outputs_queue.queue)
+            return any(
+                out is not _WAKE and not isinstance(out, EarlyT0Output)
+                for out in self.outputs_queue.queue
+            )
 
     def send_side_kv(self, meta) -> None:
         """Hand KV connector metadata to every worker's side channel, which a

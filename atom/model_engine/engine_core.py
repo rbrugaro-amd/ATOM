@@ -28,6 +28,7 @@ from atom.model_engine.dynamic_chunking import (
     DYNAMIC_CHUNKING_POLL_STEPS,
     ChunkSizePredictor,
 )
+from atom.model_engine.early_handoff import EarlyT0Handoff
 from atom.model_engine.engine_core_protocol import EngineCoreRequestType
 from atom.model_engine.engine_utility import (
     EngineUtilityHandler,
@@ -157,6 +158,9 @@ class EngineCore:
     # Whether the engine reports its prefill backlog to the CoreManager
     # (`share_cache` routing); the data-parallel engine turns it on.
     _report_backlog = False
+    # `ATOM_PD_EARLY_T0_HANDOFF`: the early final-chunk ids of a deferred P/D
+    # producer, until their held requests finish (`EarlyT0Handoff`). None off.
+    _early_t0: EarlyT0Handoff | None = None
     # Objects called around every step: `before_schedule()` ahead of
     # `schedule()`, `on_forward_done(seconds)` after a real forward or a DP
     # dummy forward (`atom.kv_transfer.engine_step_hooks`). None by default.
@@ -345,6 +349,8 @@ class EngineCore:
         self._next_idle_kv_drain = 0.0
         # `ATOM_STEP_PROFILE`: per-step host phase times (None when off).
         self._step_prof = EngineStepProfile() if envs.ATOM_STEP_PROFILE else None
+        if envs.ATOM_PD_EARLY_T0_HANDOFF:
+            self._init_early_t0()
         if self.kv_transfer_enabled and self.runs_step_hooks:
             self.step_hooks = kv_transfer_step_hooks(self, config)
             # Physical: one output per launched worker, else this waits forever.
@@ -366,6 +372,40 @@ class EngineCore:
 
         self._send_ready_signal()
         logger.info(f"{self.label}: EngineCore fully initialized and ready")
+
+    def _init_early_t0(self) -> None:
+        """`ATOM_PD_EARLY_T0_HANDOFF`: finish a held handoff request as soon as
+        TP rank 0 has its T0 on the host, while the next forward runs, instead
+        of with that forward's reply (`atom.model_engine.early_handoff`). Only
+        on a deferred P/D producer (`is_deferred_pd_producer`), whose scheduler
+        watches the holds."""
+        if getattr(self.scheduler, "_producer_watch", None) is None:
+            logger.warning(
+                "%s: ATOM_PD_EARLY_T0_HANDOFF is set but stays off: this engine "
+                "is not a P/D producer under deferred output "
+                "(ATOM_PD_PRODUCER_DEFER_OUTPUT=1 for recurrent-state models, PP=1)",
+                self.label,
+            )
+            return
+        self._early_t0 = EarlyT0Handoff(self.label)
+        self.runner_mgr.on_early_output = self._on_early_t0
+        logger.info(
+            "%s: ATOM_PD_EARLY_T0_HANDOFF on: held handoff requests finish as "
+            "soon as their T0 is on the host",
+            self.label,
+        )
+
+    def _on_early_t0(self, msg) -> None:
+        """A forward's early final-chunk ids, taken while this engine waits for
+        a runner reply (`AsyncIOProcManager.call_func`)."""
+        self._early_t0.add(msg)
+        self._finish_early_t0()
+
+    def _finish_early_t0(self) -> None:
+        """Finish every held handoff request whose T0 arrived early."""
+        out = self._early_t0.take(self.scheduler)
+        if out is not None:
+            self._postprocess((), out, None, early_t0=True)
 
     def _init_prefill_delayer(self, config: Config, cpu_group=None):
         if (
@@ -887,7 +927,7 @@ class EngineCore:
         if self.input_queue.empty() and self.utility_queue.empty():
             self._wake_event.wait(IDLE_WAIT_S)
 
-    def _postprocess(self, seqs, fwd_out, batch):
+    def _postprocess(self, seqs, fwd_out, batch, early_t0: bool = False):
         if self._report_backlog:
             # Ahead of this step's outputs, which complete or release placements.
             flush_dp_reuse(self.scheduler, self.output_queue)
@@ -897,6 +937,7 @@ class EngineCore:
             fwd_out,
             stream_output_queue=self.stream_output_queue,
             batch=batch,
+            **({"early_t0": True} if early_t0 else {}),
         )
 
         # Send stream outputs to main process via output_queue
@@ -911,9 +952,18 @@ class EngineCore:
         if finished_seqs:
             prof = getattr(self, "_step_prof", None)
             if prof is not None:
-                prof.finished = len(finished_seqs)
+                # Added to: an early T0 finish (below) lands mid-step.
+                prof.finished += len(finished_seqs)
             self._release_request_resources(finished_seqs)
             self.output_queue.put_nowait(finished_seqs)
+        early = self._early_t0
+        if early is not None:
+            if early_t0:
+                early.note_finished(fwd_out, finished_seqs)
+            else:
+                # Ids that arrived before this reply held their request.
+                self._finish_early_t0()
+                early.end_step(self.scheduler)
         # A chance for the sender before a switch interval (`yield_gil`).
         yield_gil()
 
