@@ -5633,6 +5633,48 @@ class Scheduler:
         """
         return self.is_deferred_out and bool(self._inflight_token_block)
 
+    def _early_t0_eligible(self, seq: Sequence) -> bool:
+        """Whether the landing of `seq`'s in-flight token ends it, so an early
+        copy of that token can finish it (`ATOM_PD_EARLY_T0_HANDOFF`): held
+        for it (`_inflight_token_block`), running past its prompt, a P/D
+        handoff, and without logprobs (the early copy carries none). The token
+        must be its first (T0, the only one an early copy carries): nothing
+        has landed yet and that one token is the whole budget."""
+        return (
+            seq.id in self._inflight_token_block
+            and seq.status == SequenceStatus.RUNNING
+            and not seq.is_partial_prefill
+            and not seq.return_logprobs
+            and bool((seq.kv_transfer_params or {}).get("do_remote_decode"))
+            and seq.num_placeholder_tokens > 0
+            and seq.num_completion_tokens == seq.num_placeholder_tokens
+            and seq.max_tokens <= 1
+        )
+
+    def early_t0_ids(self, candidates) -> list[int]:
+        """The ids among `candidates` whose request an early copy of its
+        in-flight token may finish now (`_early_t0_eligible`), in `running`
+        order. Deferred output only."""
+        held = self._inflight_token_block
+        if not (self.is_deferred_out and held):
+            return []
+        return [
+            seq.id
+            for seq in self.running
+            if seq.id in candidates and seq.id in held and self._early_t0_eligible(seq)
+        ]
+
+    def awaits_early_t0(self, req_id: int) -> bool:
+        """Whether an early copy of `req_id`'s T0 may still be of use: the
+        request runs and has landed no token yet."""
+        for seq in self.running:
+            if seq.id == req_id:
+                return (
+                    seq.status == SequenceStatus.RUNNING
+                    and seq.num_completion_tokens == seq.num_placeholder_tokens
+                )
+        return False
+
     def _settle_deferred_holds(
         self,
         fwd_output: ScheduledBatchOutput,
@@ -6048,12 +6090,18 @@ class Scheduler:
         fwd_output: ScheduledBatchOutput,
         stream_output_queue=None,
         batch: ScheduledBatch = None,
+        early_t0: bool = False,
     ) -> list[Sequence]:
         """Process model outputs: update tokens, check stop conditions, free blocks.
 
         Also updates num_cached_tokens for prefill seqs and tracks which seqs
         are still mid-prefill (partial chunks) so their sampled tokens can be
         discarded.
+
+        `early_t0` (`ATOM_PD_EARLY_T0_HANDOFF`): `fwd_output` holds early
+        copies of held handoff requests' T0 (`early_t0_ids`), taken while a
+        forward runs. Only those requests are touched, and the pool is not
+        settled: the forward in flight may still carry copies it moved.
         """
         # Remember which seqs were already in the middle of chunked prefill
         # before this postprocess call mutates seq.is_partial_prefill below.
@@ -6181,6 +6229,8 @@ class Scheduler:
         # would be built every step whether or not DEBUG is on.
         debug = logger.isEnabledFor(logging.DEBUG)
         for seq in self.running:
+            if early_t0 and fwd_output.get_idx(seq.id) is None:
+                continue
             error = fwd_output.constraint_errors.get(seq.id)
             if error is not None:
                 logger.error(
@@ -6712,6 +6762,9 @@ class Scheduler:
         self.engine_stats.update_throughput(
             num_generation_tokens=num_new_generation_tokens
         )
+        if early_t0:
+            # Mid-forward: the next postprocess settles and flushes.
+            return finished_seqs
         # Blocks this pass filled and released become visible to the pool's
         # backend (and through it to other engine ranks) here.
         # Demoted blocks became readable on this batch's device; publish them
