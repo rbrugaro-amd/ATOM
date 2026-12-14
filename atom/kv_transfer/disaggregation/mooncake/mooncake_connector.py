@@ -2258,10 +2258,18 @@ class MooncakeConnector(KVConnectorBase):
         self._dispatch_ready_chunked_requests()
 
     def record_kv_cache_ready(self, req_ids: list[ReqId]) -> None:
-        """Record when this prefill batch's KV writes become visible to staging."""
+        """Record when this prefill batch's KV writes become visible to staging,
+        or, on a PP producer, to the NIC reading HBM directly."""
+        # Under PP the block+slot (per-request state) path reads HBM straight
+        # from the NIC and gates on this event (`_send_transfer`), so every PP
+        # stage records it, staging or not (endpoints k3pd 0113).
         if (
             not self.is_producer
-            or (self._index_staging_pool_size == 0 and self._kv_staging is None)
+            or (
+                self._index_staging_pool_size == 0
+                and self._kv_staging is None
+                and self.pp_size == 1
+            )
             or not req_ids
         ):
             return
@@ -3337,6 +3345,13 @@ class MooncakeConnector(KVConnectorBase):
                     )
 
             if has_slot_data:
+                # The NIC reads the pages and the state slot straight from
+                # HBM, outside any stream. Under pipeline parallelism nothing
+                # the head observed orders this stage's side streams, so block
+                # the host on the stage's own readiness event before the first
+                # RDMA read (endpoints k3pd 0113; TP producers unchanged).
+                if self.pp_size > 1 and kv_cache_ready_event is not None:
+                    kv_cache_ready_event.synchronize()
                 transfer_ok = self._execute_block_slot_transfer(
                     request_data,
                     target,
